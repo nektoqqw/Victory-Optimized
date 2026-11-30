@@ -4670,8 +4670,13 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            let mut remaining = parts;
+            while remaining != 0 {
+                let first = remaining.trailing_zeros();
+                let end = first + (remaining >> first).trailing_ones();
+                remaining &= u16::MAX.checked_shl(end).unwrap_or(0);
+                let a = (page * PAGE + first as usize * PART).max(from);
+                let b = (page * PAGE + end as usize * PART).min(to);
                 if a >= b {
                     continue;
                 }
@@ -4754,6 +4759,29 @@ mod parts_tests {
                 (at(14, 9), at(14, 9) + 7, true),
             ]
         );
+    }
+
+    #[test]
+    fn every_write_mask_copies_exactly_its_marked_bytes() {
+        const PART: usize = PAGE / 16;
+        let from = PAGE + 3;
+        let to = 2 * PAGE + 5;
+        for mask in 0..=u16::MAX {
+            let actual = by_parts(vec![(from, to, true)], &[(1, 5), (2, 5)], &[mask, 1]);
+            let mut expected = Vec::<(usize, usize, bool)>::new();
+            for part in 0..=16 {
+                if (u32::from(mask) | (1 << 16)) & (1 << part) == 0 {
+                    continue;
+                }
+                let start = (PAGE + part * PART).max(from);
+                let end = (PAGE + (part + 1) * PART).min(to);
+                match expected.last_mut() {
+                    Some(last) if last.1 == start => last.1 = end,
+                    _ => expected.push((start, end, true)),
+                }
+            }
+            assert_eq!(actual, expected, "mask {mask:04x}");
+        }
     }
 }
 
