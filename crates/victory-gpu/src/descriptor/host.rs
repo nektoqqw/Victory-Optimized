@@ -4219,7 +4219,7 @@ impl HostHeap {
     /// that.
     pub(crate) fn slots_showing(
         &self,
-        raws: &std::collections::HashSet<usize>,
+        raws: &std::collections::HashMap<usize, usize>,
         frame: u64,
         cutoff: u64,
     ) -> Vec<(u32, usize, bool, bool, bool)> {
@@ -4232,7 +4232,7 @@ impl HostHeap {
                     let r = slot.lock().unwrap_or_else(|e| e.into_inner());
                     windows::core::Interface::as_raw(r.as_ref()?) as usize
                 };
-                raws.contains(&raw).then(|| {
+                raws.contains_key(&raw).then(|| {
                     let i = i as u32;
                     let title = i < self.count && !self.sampler;
                     let ok = title && tabled_out() && self.tabled_stamp(i) != 0;

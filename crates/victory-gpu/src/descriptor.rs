@@ -2017,7 +2017,9 @@ pub(crate) fn evictable_slots(
     frame: u64,
     cutoff: u64,
 ) -> (std::collections::HashMap<usize, Vec<(usize, u32, bool)>>, u64, u64, Vec<usize>) {
-    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    if raws.is_empty() {
+        return (std::collections::HashMap::new(), 0, 0, Vec::new());
+    }
     let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
     let mut blocked = std::collections::HashSet::new();
     // Blocked for another reason than being picked by index.
@@ -2032,7 +2034,7 @@ pub(crate) fn evictable_slots(
             let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
                 continue;
             };
-            for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+            for (index, raw, ok, lately, indexed) in host.slots_showing(raws, frame, cutoff) {
                 if lately {
                     seen.insert(raw);
                 }

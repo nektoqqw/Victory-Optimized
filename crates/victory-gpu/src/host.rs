@@ -12076,6 +12076,8 @@ struct Batch {
     sift_marks: Vec<std::sync::atomic::AtomicBool>,
     /// Storage for the spans built before walking the recorded steps.
     front_refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Ranges for the current flush's write-watch request.
+    flush_ranges: Vec<(usize, usize)>,
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
@@ -12141,7 +12143,7 @@ fn refresh_front() -> bool {
 /// them, and each is sifted beside the others' copies.
 fn front_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::toggled!("VICTORY_FRONT_SIFT"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FRONT_SIFT"))
 }
 
 /// Check each candidate against the current write journal. Compact the
@@ -12423,6 +12425,7 @@ impl Batch {
         self.kept.clear();
         self.fills.clear();
         self.ahead.clear();
+        self.flush_ranges.clear();
         self.front = false;
         self.spans.clear();
         self.spans_at.clear();
@@ -12506,13 +12509,13 @@ impl Batch {
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
-        match self.index.get(&key) {
-            Some(&at) => {
-                let r = &mut self.refreshes[at];
+        match self.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                let r = &mut self.refreshes[*entry.get()];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
             }
-            None => {
-                self.index.insert(key, self.refreshes.len());
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
             }
         }
@@ -12654,10 +12657,11 @@ impl Batch {
         lap = std::time::Instant::now();
         let ahead = !kept && spans.len() > 1;
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
-            FRONT[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-            if !ranges.is_empty() {
-                crate::watch::ask_ahead(&ranges);
+            self.flush_ranges.clear();
+            self.flush_ranges.extend(spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)));
+            FRONT[3].fetch_add(self.flush_ranges.len() as u64, Ordering::Relaxed);
+            if !self.flush_ranges.is_empty() {
+                crate::watch::ask_ahead(&self.flush_ranges);
             }
         }
         FRONT[1].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -12686,9 +12690,9 @@ impl Batch {
         self.front_refreshes = spans;
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
-        PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
-        PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+        let summed = [0, 2].map(|index| PREPARING[index].load(Ordering::Relaxed));
+        PREPARING[2].fetch_sub(summed[1].saturating_sub(before[1]), Ordering::Relaxed);
+        PREPARING[0].fetch_sub(summed[0].saturating_sub(before[0]), Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -12840,16 +12844,16 @@ impl Batch {
         let ahead = !kept && self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
+            self.flush_ranges.clear();
+            self.flush_ranges.extend(self
                 .refreshes
                 .iter()
                 .filter(|r| r.0.asked_ahead())
-                .map(|r| (r.1, r.2))
-                .collect();
+                .map(|r| (r.1, r.2)));
             if many {
-                AMONG[3].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                AMONG[3].fetch_add(self.flush_ranges.len() as u64, Ordering::Relaxed);
             }
-            crate::watch::ask_ahead(&ranges);
+            crate::watch::ask_ahead(&self.flush_ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if many {
@@ -12911,7 +12915,7 @@ impl Batch {
 /// them, and each is sifted beside the others' copies.
 fn flush_sift() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::toggled!("VICTORY_FLUSH_SIFT"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FLUSH_SIFT"))
 }
 
 #[cfg(test)]
