@@ -596,7 +596,7 @@ static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static CRITICAL_DROPS: AtomicU64 = AtomicU64::new(0);
 static PEAK_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
+pub(super) static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn recovery_stats() {
     tracing::info!(

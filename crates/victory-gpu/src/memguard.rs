@@ -72,7 +72,7 @@ fn watch_commit(mut file: std::fs::File) {
     let mut last_line = None;
     let mut previous_low = false;
     let mut peak_commit = 0;
-    let _ = writeln!(file, "elapsed_ms,frame,commit_mib,limit_mib,peak_commit_mib,private_mib,working_mib,psos_outstanding,status");
+    let _ = writeln!(file, "elapsed_ms,frame,commit_mib,limit_mib,peak_commit_mib,private_mib,working_mib,psos_outstanding,psos_active,psos_made,psos_loaded,compile_deferrals,card_mirror_span_mib,texture_staging_mib,upload_list_mib,scratch_mib,small_card_bypassed_mib,status");
     loop {
         let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
         // SAFETY: the OS writes to the sized structure on this thread.
@@ -82,13 +82,19 @@ fn watch_commit(mut file: std::fs::File) {
         let mib = |pages: usize| (pages as u64 * info.PageSize as u64) >> 20;
         let commit = mib(info.CommitTotal);
         peak_commit = peak_commit.max(commit);
-        if sampled && (low != previous_low || stop || last_line.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(5))) {
+        let interval = if available.is_some_and(|bytes| bytes <= COMMIT_FLOOR_MB << 20) { 1 } else { 5 };
+        if sampled && (low != previous_low || stop || last_line.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(interval))) {
             last_line = Some(Instant::now());
             let p = crate::compilemem::process_memory();
             let status = if stop { "emergency_exit" } else if low { "low_commit" } else { "sample" };
-            let _ = writeln!(file, "{},{},{},{},{},{},{},{},{}", began.elapsed().as_millis(),
+            let [outstanding, active, made, loaded] = crate::pipeline::memory_sample();
+            let _ = writeln!(file, "{},{},{},{},{},{},{},{outstanding},{active},{made},{loaded},{},{},{},{},{},{},{status}", began.elapsed().as_millis(),
                 crate::frame::current(), commit, mib(info.CommitLimit), peak_commit,
-                p.private >> 20, p.working >> 20, crate::pipeline::making(), status);
+                p.private >> 20, p.working >> 20, COMMIT_DEFERRALS.load(Ordering::Relaxed),
+                crate::shadow::live_span_bytes() >> 20, crate::texture::live_staging_bytes() >> 20,
+                crate::host::ALIVE[7].load(Ordering::Relaxed) >> 20,
+                crate::host::ALIVE[2].load(Ordering::Relaxed) >> 20,
+                crate::shadow::SMALL_CARD_BYPASSED.load(Ordering::Relaxed) >> 20);
             if stop {
                 // This file is written directly, outside the async tracing
                 // queue. Do not wait on DLL detach or GPU teardown when a

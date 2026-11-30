@@ -172,7 +172,7 @@ impl Drop for CardCpu {
 
 /// Allocate the GPU side first only for the private-mirror experiment. The
 /// stock path keeps its allocation order and neither path allocates an unused mirror.
-fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
+fn buffer_sides(size: u64, make_card: impl FnOnce(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
 {
     let host = host()?;
@@ -484,6 +484,10 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// Rounded bytes of extra device-local buffers avoided by checking the
+/// title's logical length before rounding the D3D12 allocation.
+pub(crate) static SMALL_CARD_BYPASSED: AtomicU64 = AtomicU64::new(0);
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -542,6 +546,10 @@ fn card_all() -> bool {
 
 fn card_copy_size_allowed(size: u64, least: u64) -> bool {
     size >= least && size < 1 << 30
+}
+
+fn regular_card_candidate(logical_len: u64, least: u64, force_all: bool) -> bool {
+    force_all || logical_len >= least
 }
 
 fn reserve_card_copy_bytes(bytes: &AtomicU64, size: u64, most: u64) -> bool {
@@ -7821,7 +7829,21 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // The size rule is about the buffer the title uses. With a 64 KiB
+        // minimum, checking the rounded size promoted even a 16-byte buffer
+        // to two D3D12 resources during the first mission's allocation burst.
+        // A rejected promotion uses the same shared side as a budget miss.
+        let make_card = |size| {
+            if big && regular_card_candidate(len, card_limits().0, card_all()) {
+                card_for(size)
+            } else {
+                if big {
+                    SMALL_CARD_BYPASSED.fetch_add(size, Ordering::Relaxed);
+                }
+                None
+            }
+        };
+        let (buffer, data, cpu) = buffer_sides(size, make_card, &CARD_BYTES[0])?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -9302,6 +9324,17 @@ mod window_tests {
         let values: Vec<u32> = of_fourth.iter().filter_map(Weak::upgrade).map(|v| *v).collect();
         assert_eq!(values, [1, 2, 3]);
         assert_eq!((of_second.len(), of_third.len()), (1, 2));
+    }
+
+    #[test]
+    fn card_admission_uses_logical_size_before_alignment() {
+        let minimum = 64 << 10;
+        for len in [16u64, 4096, minimum - 1] {
+            assert!(super::card_copy_size_allowed(len.next_multiple_of(minimum), minimum));
+            assert!(!super::regular_card_candidate(len, minimum, false));
+            assert!(super::regular_card_candidate(len, minimum, true));
+        }
+        assert!(super::regular_card_candidate(minimum, minimum, false));
     }
 
     #[test]
