@@ -196,16 +196,18 @@ impl Drop for ReadBack {
 }
 
 pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<ReadBack> {
-    let pooled = readback_pool();
-    let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
-    if pooled
-        && !crate::residency::pressured()
+    let exact = size.max(1);
+    let cap = pool_cap(readback_pool(), crate::residency::pressured(), crate::residency::limited_host_ram());
+    let bucket = bucket_capacity(exact).filter(|&bytes| bytes <= cap);
+    if let Some(capacity) = bucket
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
         return Some(ReadBack(Some(raw)));
     }
-    let buffer = host.read_back_buffer(capacity)?;
+    let (buffer, capacity) = readback_allocation(exact, bucket, |bytes| {
+        host.make_readback_buffer(bytes, bytes == exact)
+    })?;
     let mut data = std::ptr::null_mut();
     // SAFETY: a fresh `D3D12_HEAP_TYPE_READBACK` buffer of `capacity` bytes,
     // mapped once for its lifetime.
@@ -217,26 +219,38 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     Some(ReadBack(Some(RawReadBack { buffer, data: data.cast(), capacity })))
 }
 
+/// CGBJ 6ec6bb8 (GPL-3.0-or-later) retries at the original size when the bucket
+/// cannot be allocated. Here the existing fence retirement still owns reuse.
+fn readback_allocation<T>(exact: u64, bucket: Option<u64>, mut allocate: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
+    if let Some(bytes) = bucket.filter(|&bytes| bytes != exact)
+        && let Some(buffer) = allocate(bytes)
+    {
+        return Some((buffer, bytes));
+    }
+    allocate(exact).map(|buffer| (buffer, exact))
+}
+
 fn give_read_back(raw: RawReadBack) {
     let most = pool_cap(
         readback_pool(),
         crate::residency::pressured(),
         crate::residency::limited_host_ram(),
     );
-    let mut freed = Vec::new();
-    if let Some(rejected) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most) {
-        freed.push(rejected);
+    if raw.capacity > most || bucket_capacity(raw.capacity) != Some(raw.capacity) {
+        return;
     }
+    let rejected = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(raw, most);
     if crate::host::allocator_trim().is_some() {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let now = crate::host::now_ms();
         let last = LAST.load(Ordering::Relaxed);
         if now >= last + 10_000 && LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            freed.extend(READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window());
+            let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window();
+            drop(freed);
         }
     }
     // Dropped outside the pool lock (`D3DKMTDestroyAllocation2`).
-    drop(freed);
+    drop(rejected);
 }
 
 /// Frees all idle read-back buffers when host memory is pressured.
@@ -663,6 +677,23 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn rounded_readback_falls_back_to_exact_size_once() {
+        let mut sizes = Vec::new();
+        let result = readback_allocation(5000, Some(8192), |size| {
+            sizes.push(size);
+            (size == 5000).then_some(size)
+        });
+        assert_eq!(result, Some((5000, 5000)));
+        assert_eq!(sizes, [8192, 5000]);
+        let mut attempts = 0;
+        assert_eq!(readback_allocation(8192, Some(8192), |_| {
+            attempts += 1;
+            None::<()>
+        }), None);
+        assert_eq!(attempts, 1);
     }
 
     #[test]

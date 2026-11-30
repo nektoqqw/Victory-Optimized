@@ -72,6 +72,11 @@ opt-level = 2
 [profile.release]
 debug = "line-tables-only"
 
+[profile.optimized]
+inherits = "release"
+lto = "thin"
+codegen-units = 8
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

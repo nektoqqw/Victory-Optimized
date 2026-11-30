@@ -693,7 +693,9 @@ impl HostPipeline {
                     super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateComputePipelineState(&desc) })?
                 }
             };
-            tracing::info!(?shaders, "host pipeline");
+            if crate::asked_for!("VICTORY_VERBOSE_PIPELINES") {
+                tracing::info!(?shaders, "host pipeline");
+            }
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
@@ -887,7 +889,9 @@ impl HostPipeline {
                 super::refused::retry(shaders, &dxils, || unsafe { host.device.CreateGraphicsPipelineState(&desc) })?
             }
         };
-        tracing::info!(?shaders, "host pipeline");
+        if crate::asked_for!("VICTORY_VERBOSE_PIPELINES") {
+            tracing::info!(?shaders, "host pipeline");
+        }
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,

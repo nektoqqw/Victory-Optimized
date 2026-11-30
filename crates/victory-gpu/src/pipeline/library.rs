@@ -1457,7 +1457,8 @@ pub(crate) fn early_keys() -> HashSet<String> {
 pub(crate) fn note_used(key: &str) {
     let mut used = used();
     let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    if set.len() < EARLY_MAX && !set.contains(key) {
+        set.insert(key.to_owned());
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }

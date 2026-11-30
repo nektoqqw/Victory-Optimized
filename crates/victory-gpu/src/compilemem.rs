@@ -112,7 +112,30 @@ impl Estimator {
 /// (`residency::upload_refused`): while others run, wait.
 pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, expected: u64, just_failed: bool) -> Verdict {
     let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), figures, floors);
-    if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
+    if verdict != Verdict::Allow || running == 0 {
+        return verdict;
+    }
+    if just_failed || figures.is_some_and(|figures| running >= parallel_limit(figures, floors, expected)) {
+        Verdict::Throttle
+    } else {
+        Verdict::Allow
+    }
+}
+
+/// Keep enough commit for one more compile and outstanding staging allocations.
+/// Under physical pressure, count available RAM as well: overlapping driver
+/// compiles can otherwise page each other's inputs out while the commit gate passes.
+fn parallel_limit(figures: Figures, floors: Floors, expected: u64) -> usize {
+    const STAGING_HEADROOM: u64 = 512 << 20;
+    const PHYSICAL_HEADROOM: u64 = 1 << 30;
+    let expected = expected.max(LEAST);
+    let commit = if floors.commit == 0 { u64::MAX } else {
+        figures.free_commit.saturating_sub(floors.commit).saturating_sub(STAGING_HEADROOM)
+    };
+    let physical = if floors.physical == 0 { u64::MAX } else {
+        figures.free_physical.saturating_sub(floors.physical.max(PHYSICAL_HEADROOM))
+    };
+    (commit.min(physical) / expected).clamp(1, usize::MAX as u64) as usize
 }
 
 /// One compile in progress.
@@ -424,15 +447,17 @@ mod tests {
 
     #[test]
     fn the_cost_of_the_running_ones_is_taken_off_the_free_memory() {
-        // 8 GB free, floor 1: seven compiles of 1 GB may be running, not eight.
-        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 7, GB, false), Verdict::Allow);
+        // 8 GB free, floor 1: admit up to seven compiles of 1 GB total.
+        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 6, GB, false), Verdict::Allow);
+        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 7, GB, false), Verdict::Throttle);
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 8, GB, false), Verdict::Throttle);
         // Dearer compiles, fewer at once.
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 3, 3 * GB, false), Verdict::Throttle);
-        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 2, 3 * GB, false), Verdict::Allow);
-        // Commit is held to its floor the same way: 7 GB over a 4 GB floor
-        // leaves room for three of 1 GB, not four.
-        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
+        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 1, 3 * GB, false), Verdict::Allow);
+        assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 2, 3 * GB, false), Verdict::Throttle);
+        // 7 GB free with a 4 GB floor and 512 MiB for staging admits two.
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 1, GB, false), Verdict::Allow);
+        assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 2, GB, false), Verdict::Throttle);
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
     }
 
@@ -470,8 +495,8 @@ mod tests {
             started += 1;
             assert!(started < 100);
         }
-        assert_eq!(started, 8, "the eighth sees seven running, 7 GB over the floor");
-        assert_eq!(s.running.len(), 8);
+        assert_eq!(started, 7, "the next compile would use the physical reserve");
+        assert_eq!(s.running.len(), 7);
         // Short of free memory (half a GB, under the soft floor): one runs,
         // and the next waits (Throttle), none is refused.
         let mut low = State::default();

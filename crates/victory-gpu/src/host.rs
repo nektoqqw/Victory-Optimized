@@ -3192,7 +3192,10 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
     if pooled.is_empty() {
         return;
     }
-    let most = upload_pool_most();
+    let most = retained_upload_bytes();
+    if most == 0 {
+        return;
+    }
     let mut freed = Vec::new();
     for (chunk, class, shared) in pooled {
         if let Some(chunk) = UPLOAD_SPARE[usize::from(shared)].lock().unwrap_or_else(|e| e.into_inner()).give(chunk, class, most) {
@@ -3208,10 +3211,21 @@ fn give_uploads(pooled: Vec<(Chunk, u64, bool)>) {
 /// free ([`keeps_under_pressure`]); else down to a hot floor, all of them
 /// gone only when commit is critical ([`spare_trim_to`]).
 fn trim_spare_uploads() {
-    let most = spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit());
+    let most = retained_upload_bytes();
     for spare in &UPLOAD_SPARE {
         let freed = spare.lock().unwrap_or_else(|e| e.into_inner()).trim_to(most);
         drop(freed); // Release D3D12 objects outside the lock.
+    }
+}
+
+/// The return path and the pressure sweep share their cap. Otherwise every
+/// retired recording refills both idle pools between pressure sweeps.
+fn retained_upload_bytes() -> u64 {
+    let configured = upload_pool_most();
+    if crate::residency::pressured() {
+        configured.min(spare_trim_to(keeps_under_pressure(), crate::residency::critical_commit()))
+    } else {
+        configured
     }
 }
 
@@ -13296,14 +13310,38 @@ impl Host {
             0..=0x100_0000 => size.max(64 << 10).next_power_of_two(),
             _ => size.next_multiple_of(8 << 20),
         };
-        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pooled
-            && let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer))
-        {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
-            return Some(buffer.clone());
+        if pooled {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, buffer)) = pool.iter().find(|(kept, buffer)| *kept == size && idle(buffer)) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::ReadBacksReused, 1);
+                return Some(buffer.clone());
+            }
         }
+        let buffer = self.make_readback_buffer(size, true)?;
+        if pooled {
+            let mut freed = Vec::new();
+            {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let full = |pool: &[(u64, ID3D12Resource)]| {
+                    pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
+                };
+                while full(&pool) {
+                    let Some(i) = pool.iter().position(|(_, b)| idle(b)) else { break };
+                    freed.push(pool.swap_remove(i));
+                }
+                if !full(&pool) {
+                    pool.push((size, buffer.clone()));
+                }
+            }
+            drop(freed);
+        }
+        Some(buffer)
+    }
+
+    /// Texture readbacks own a separate fence-retired, persistently mapped
+    /// pool. Allocate the requested size directly for that pool.
+    pub(crate) fn make_readback_buffer(&self, size: u64, retry: bool) -> Option<ID3D12Resource> {
         #[cfg(feature = "diagnostics")]
         {
             crate::copystat::add(crate::copystat::C::ReadBacksMade, 1);
@@ -13341,7 +13379,7 @@ impl Host {
             }
         };
         let mut made = create(&mut buffer);
-        if made.is_err() && crate::fetchmem::on() {
+        if made.is_err() && retry && crate::fetchmem::on() {
             // A small buffer must not cost the title its life: one more try after a moment, while the card
             // retires what it holds; the caller goes on without a read back.
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -13349,25 +13387,11 @@ impl Host {
             made = create(&mut buffer);
         }
         match made {
-            Ok(()) => {
-                if pooled && let Some(buffer) = &buffer {
-                    let full = |pool: &Vec<(u64, ID3D12Resource)>| {
-                        pool.len() >= KEPT || pool.iter().map(|(kept, _)| kept).sum::<u64>() + size > KEPT_BYTES
-                    };
-                    while full(&pool) {
-                        let Some(i) = pool.iter().position(|(_, b)| idle(b)) else {
-                            break;
-                        };
-                        pool.swap_remove(i);
-                    }
-                    if !full(&pool) {
-                        pool.push((size, buffer.clone()));
-                    }
-                }
-                buffer
-            }
+            Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
+                if retry {
+                    tracing::warn!(error = %e, size, "no read-back buffer");
+                }
                 None
             }
         }

@@ -395,17 +395,36 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.make_with(|| {
-            let began = Instant::now();
-            let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-            made
-        });
+        self.make_with(|| self.build());
+    }
+
+    fn build(&self) -> Option<HostPipeline> {
+        let began = Instant::now();
+        let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
+        super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+        made
+    }
+
+    /// The title can still make a compute PSO itself when nobody is building
+    /// it. A worker already in the driver must use the frame's bounded wait.
+    fn try_make(&self) -> bool {
+        let guard = match self.building.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        self.make_locked(guard, || self.build());
+        true
     }
 
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        let guard = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        self.make_locked(guard, build);
+    }
+
+    fn make_locked(&self, guard: std::sync::MutexGuard<'_, ()>, build: impl FnOnce() -> Option<HostPipeline>) {
         {
-            let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+            let _one = guard;
             if self.made.get().is_none() && self.retry_eligible() {
                 let retry = self.deferral_generation.load(Ordering::Acquire) != 0;
                 if retry {
@@ -676,6 +695,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
         super::library::note_used(&p.key);
+        let pin = PENDING_BY_KEY.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            .and_then(|map| map.prefetched.remove(&p.key));
+        drop(pin);
     }
     if p.made.get().is_none() {
         let generation = p.deferral_generation.load(Ordering::Acquire);
@@ -685,20 +707,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
         if p.waiting_on(generation) {
-            if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it.
+            let compute = p.graphics.is_none() && compute_waits();
+            let left = compute.then(|| compute_remaining(frame)).unwrap_or_default();
+            if !left.is_zero() {
                 let began = Instant::now();
-                p.make();
+                if !p.try_make() {
+                    // Preserve the longer compute allowance for passes that
+                    // may run only once, while capping a wait on an existing worker.
+                    let budget = if p.waits_as_screen() { None } else { Some(left) };
+                    wait(p, frame, generation, budget);
+                }
                 compute_spent(frame, began.elapsed());
             } else {
-                let frame = crate::frame::current();
-                wait(p, frame, generation);
-                if p.graphics.is_some() && p.made.get().is_none() {
+                wait(p, frame, generation, None);
+            }
+            if p.made.get().is_none() {
+                if p.graphics.is_some() {
                     p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 }
-                if p.made.get().is_none() {
-                    dropped(p, frame);
-                }
+                dropped(p, frame);
             }
         }
         if p.waits_as_screen()
@@ -837,9 +864,10 @@ fn compute_time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mu
 /// one after the other for over 30 s; the title's own watchdog ends the game
 /// when its frames stop that long (the access violation at
 /// `+0x23cf683`, #1031, #1428).
-fn compute_room(frame: u64) -> bool {
+fn compute_remaining(frame: u64) -> Duration {
     let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    compute_time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+    compute_time_for_frame(&mut spent, frame)
+        .map_or(Duration::ZERO, |time| compute_waits_most().saturating_sub(*time))
 }
 
 /// `took` was waited by a dispatch of `frame` for its compute pipeline.
@@ -908,7 +936,7 @@ pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
         map.live.insert(key.clone(), Arc::downgrade(&live));
         live
     };
-    if keep {
+    if keep && !chosen.used.load(Ordering::Relaxed) {
         map.prefetched.entry(key).or_insert_with(|| chosen.clone());
     }
     chosen
@@ -926,7 +954,10 @@ fn prefetch() {
         let _ = std::thread::Builder::new().name("victory-pipeline-prefetch".into()).spawn(move || {
             let began = Instant::now();
             let wanted = super::library::early_keys();
-            let recipes = super::known::recipes(&dir, &wanted);
+            let mut recipes = super::known::recipes(&dir, &wanted);
+            // These opening-scene passes can be called only once. Queue their
+            // persisted recipes before saturating the driver with ordinary PSOs.
+            recipes.sort_by_cached_key(|(shaders, _)| !scene_input(shaders));
             let described = recipes.len();
             let mut started = 0;
             for (shaders, graphics) in recipes {
@@ -1116,12 +1147,12 @@ fn screen_wait_once() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64, generation: u64) {
+fn wait(p: &Pending, frame: u64, generation: u64, budget_override: Option<Duration>) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
     }
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = budget_override.unwrap_or_else(|| if screen { screen_budget() } else { wait_budget() });
     let room = held_room();
     if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
@@ -2057,6 +2088,16 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    #[test]
+    fn a_title_compute_request_does_not_take_the_worker_build_lock() {
+        let p = Pending::new(Vec::new(), None);
+        let building = p.building.lock().unwrap();
+        assert!(!p.try_make());
+        drop(building);
+        assert!(p.try_make());
+        assert!(p.made.get().is_some());
     }
 
     #[test]

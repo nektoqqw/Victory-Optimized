@@ -2084,7 +2084,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
             // host texture: those draw black while the normal queue fills the
             // line. The 72% setting is unchanged; this only reserves headroom
             // inside it.
-            let line = room_line(budget).saturating_sub(face_headroom_bytes());
+            let line = streaming_line(budget, crate::residency::pressured())
+                .saturating_sub(face_headroom_bytes());
             let credited = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept(memory)
@@ -2491,6 +2492,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
         return None;
     }
     let [budget, used, ..] = memory?;
+    let streaming_line = streaming_line(budget, crate::residency::pressured());
     Some(
         [
             budget,
@@ -2503,7 +2505,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 8]> {
             // kept inside the 72% line, and the texture bytes that count
             // toward first uploads. Logging only the raw line made the
             // starvation look like it began 20 seconds later than it did.
-            room_line(budget).saturating_sub(face_headroom_bytes()),
+            streaming_line.saturating_sub(face_headroom_bytes()),
             KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total(),
         ]
         .map(|bytes| bytes >> 20),
@@ -2578,8 +2580,28 @@ pub(crate) fn room_line(budget: u64) -> u64 {
     } else {
         None
     };
-    let framegen_reserve = std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some();
+    static FRAMEGEN_RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let framegen_reserve = *FRAMEGEN_RESERVE.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_ROOM_RESERVE").is_some());
     room_line_for(budget, percent, framegen_reserve, crate::streamline::framegen_available())
+}
+
+/// During host pressure leave more of the effective WDDM budget to fresh
+/// render targets and in-flight copies. First uploads and critical views
+/// keep their existing admission path and priorities.
+#[cfg(windows)]
+fn streaming_line(budget: u64, pressured: bool) -> u64 {
+    streaming_line_for(budget, room_line(budget), pressured)
+}
+
+#[cfg(any(windows, test))]
+fn streaming_line_for(budget: u64, normal: u64, pressured: bool) -> u64 {
+    const SMALL_BUDGET: u64 = 8 << 30;
+    const EXTRA_RESERVE: u64 = 512 << 20;
+    if !pressured || budget > SMALL_BUDGET {
+        return normal;
+    }
+    let reserve = (budget / 6).min((768 << 20) + EXTRA_RESERVE);
+    normal.min(budget.saturating_sub(reserve))
 }
 
 #[cfg(any(windows, test))]
@@ -6667,6 +6689,17 @@ float4 lit() : SV_Target { return 1.0; }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under
     /// 90 % of it.
+    #[test]
+    fn ordinary_streaming_leaves_headroom_on_a_small_card_under_pressure() {
+        let gib = 1 << 30;
+        let budget = 6 * gib;
+        let normal = budget * 9 / 10;
+        assert_eq!(super::streaming_line_for(budget, normal, false), normal);
+        assert_eq!(super::streaming_line_for(budget, normal, true), 5 * gib);
+        assert_eq!(super::streaming_line_for(budget, 4 * gib, true), 4 * gib);
+        assert_eq!(super::streaming_line_for(12 * gib, 11 * gib, true), 11 * gib);
+    }
+
     #[test]
     fn room_line_follows_the_budget() {
         const MIB: u64 = 1 << 20;

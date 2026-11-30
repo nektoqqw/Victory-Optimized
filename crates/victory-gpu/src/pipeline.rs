@@ -194,7 +194,7 @@ impl Shader {
                     crate::pairmiss::name(&self.container, &self.hash);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
+                    Ok(t) if crate::asked_for!("VICTORY_VERBOSE_PIPELINES") => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
@@ -202,6 +202,7 @@ impl Shader {
                         ms,
                         "shader translated"
                     ),
+                    Ok(_) => {}
                     Err(e) => {
                         refused::untranslated(&self.hash);
                         tracing::warn!(
