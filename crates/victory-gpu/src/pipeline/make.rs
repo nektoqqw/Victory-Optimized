@@ -24,7 +24,7 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -874,10 +874,14 @@ fn prefetch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
-/// The early list's pipelines by key, made ready from the book of known
-/// pipelines (`known::recipes`) before the title creates them, or as the
-/// title created them first: one for each key, kept for the run.
-static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+#[derive(Default)]
+struct PendingByKey {
+    live: std::collections::HashMap<String, Weak<Pending>>,
+    prefetched: std::collections::HashMap<String, Arc<Pending>>,
+    inserts: usize,
+}
+
+static PENDING_BY_KEY: Mutex<Option<PendingByKey>> = Mutex::new(None);
 
 /// The pending pipeline for a title pipeline just described: the one made
 /// ready for its key if there is one (it may be made already), else `p`.
@@ -889,11 +893,25 @@ static PREFETCHED: Mutex<Option<std::collections::HashMap<String, Arc<Pending>>>
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    if !prefetch_on() || !super::library::wanted_early(&p.key) {
-        return Arc::new(p);
+    let keep = prefetch_on() && super::library::wanted_early(&p.key);
+    let mut map = PENDING_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_default();
+    let key = p.key.clone();
+    let chosen = if let Some(live) = map.live.get(&key).and_then(Weak::upgrade) {
+        live
+    } else {
+        let live = Arc::new(p);
+        map.inserts += 1;
+        if map.inserts.is_multiple_of(512) {
+            map.live.retain(|_, p| p.strong_count() != 0);
+        }
+        map.live.insert(key.clone(), Arc::downgrade(&live));
+        live
+    };
+    if keep {
+        map.prefetched.entry(key).or_insert_with(|| chosen.clone());
     }
-    let mut map = PREFETCHED.lock().unwrap_or_else(|e| e.into_inner());
-    map.get_or_insert_default().entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    chosen
 }
 
 /// At the title's first pipeline: the early list's pipelines are described
@@ -1941,11 +1959,12 @@ mod tests {
         let graphics = || None;
         let first = adopt(Pending::new(Vec::new(), graphics()));
         let again = adopt(Pending::new(Vec::new(), graphics()));
-        assert!(!Arc::ptr_eq(&first, &again), "not on the early list: each its own");
+        assert!(Arc::ptr_eq(&first, &again), "the same live key shares its queue claim and backoff");
         super::super::library::note_used(&first.key);
         let ready = adopt(Pending::new(Vec::new(), graphics()));
         let title = adopt(Pending::new(Vec::new(), graphics()));
         assert!(Arc::ptr_eq(&ready, &title), "on the early list: one for its key");
+        assert!(Arc::ptr_eq(&first, &ready), "promoting the key keeps the original live entry");
     }
 
     #[test]
