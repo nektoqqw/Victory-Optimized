@@ -831,7 +831,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
+        return super::refused::create_on_driver(create);
     };
     let began = std::time::Instant::now();
     let (loaded, named, held, during_save) = if never_load() {
@@ -893,7 +893,7 @@ pub(crate) fn pipeline(
             return Err(crate::memguard::refusal());
         };
         let _call = call("make", name);
-        create()?
+        super::refused::create_on_driver(create)?
     };
     MADE.fetch_add(1, Ordering::Relaxed);
     MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);

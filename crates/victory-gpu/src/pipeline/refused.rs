@@ -225,6 +225,9 @@ pub(crate) fn failed(
     error: &windows::core::Error,
     code: &[&[u8]],
 ) {
+    if crate::memguard::deferred() && error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        return;
+    }
     let key = key(shaders);
     let hr = error.code().0 as u32;
     let host = crate::host::host();
@@ -284,12 +287,26 @@ pub(crate) fn retry(
     code: &[&[u8]],
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> Option<ID3D12PipelineState> {
-    if !retry_on() || !lacks(code).is_empty() {
+    if crate::memguard::deferred() || !retry_on() || !lacks(code).is_empty() {
         return None;
     }
-    let made = create();
+    let _permit = crate::compilemem::begin(&key(shaders))?;
+    let made = create_on_driver(create);
     retried(shaders, &made);
     made.ok()
+}
+
+pub(super) static DRIVER_OUT_OF_MEMORY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn create_on_driver<T>(
+    create: impl FnOnce() -> windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    let result = create();
+    if result.as_ref().is_err_and(|e| e.code() == windows::Win32::Foundation::E_OUTOFMEMORY) {
+        DRIVER_OUT_OF_MEMORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    result
 }
 
 /// A shader that does not translate, counted once by hash.

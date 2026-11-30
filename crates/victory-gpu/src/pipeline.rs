@@ -1245,6 +1245,7 @@ mod library;
 pub(crate) mod loose_trace;
 #[cfg(windows)]
 mod make;
+pub(crate) use make::recovery_stats as report_pso_recovery;
 #[cfg(windows)]
 pub(crate) mod samplers;
 #[cfg(windows)]

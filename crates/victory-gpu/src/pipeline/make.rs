@@ -76,9 +76,12 @@ pub(crate) struct Pending {
     /// Until when (`crate::host::now_ms`) a compile put off for the PC's low
     /// memory is not tried again.
     retry_at: AtomicU64,
+    deferral_generation: AtomicU64,
+    retry_commit_floor: AtomicU64,
     /// The first frame whose draw of this pass over the screen was dropped
     /// after the whole wait (`u64::MAX`: none, or already drawn since).
     screen_dropped: AtomicU64,
+    critical_deferral_reported: AtomicBool,
     /// Draws dropped while it was not made yet ([`most_dropped`]).
     dropped_draws: AtomicU64,
     /// A pass over the screen whose wait ran out ([`screen_wait_once`]).
@@ -366,6 +369,7 @@ impl Pending {
             was_early_compute: AtomicBool::new(false),
             asked_frame: AtomicU64::new(0),
             screen_dropped: AtomicU64::new(u64::MAX),
+            critical_deferral_reported: AtomicBool::new(false),
             dropped_draws: AtomicU64::new(0),
             ran_out: AtomicBool::new(false),
             made: OnceLock::new(),
@@ -375,6 +379,8 @@ impl Pending {
             waiters: AtomicU32::new(0),
             building: Mutex::new(()),
             retry_at: AtomicU64::new(0),
+            deferral_generation: AtomicU64::new(0),
+            retry_commit_floor: AtomicU64::new(0),
         }
     }
 
@@ -400,20 +406,31 @@ impl Pending {
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         {
             let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
-            if self.made.get().is_none() {
-                crate::memguard::take_deferred();
+            if self.made.get().is_none() && self.retry_eligible() {
+                let retry = self.deferral_generation.load(Ordering::Acquire) != 0;
+                if retry {
+                    RETRIES.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = crate::memguard::take_deferred();
                 // A failed translation must complete this queue entry and wake its waiters:
                 // a panic left `made` empty for ever and the worker thread gone with it.
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(build)) {
                     Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
                     Err(_) => {
                         tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
-                        crate::memguard::take_deferred();
-                        (None, false)
+                        let _ = crate::memguard::take_deferred();
+                        (None, None)
                     }
                 };
-                if !settle(&self.made, built, deferred) && self.made.get().is_none() {
-                    self.defer();
+                match settle(&self.made, built, deferred) {
+                    BuildOutcome::Deferred(reason) => self.defer(reason),
+                    BuildOutcome::Ready if retry => {
+                        RETRY_SUCCESSES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BuildOutcome::Failed => {
+                        TERMINAL_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    BuildOutcome::Ready => {}
                 }
             }
         }
@@ -427,28 +444,53 @@ impl Pending {
 /// is tried again.
 const RETRY_AFTER_MS: u64 = 1000;
 
-/// Records what a build gave in `slot`, once: true if it was recorded. A build
-/// that gave nothing because the memory guard put off its compile (`deferred`)
-/// is not recorded: the pipeline is not refused, only not made yet, and the
-/// next ask makes it. (A refusal of the host's own is recorded for the run.)
-fn settle<T>(slot: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
-    if deferred && built.is_none() {
-        return false;
+enum BuildOutcome {
+    Ready,
+    Failed,
+    Deferred(crate::memguard::Deferral),
+}
+
+/// The caller serializes builds. A deferral leaves the result slot available
+/// for a future attempt, whereas a terminal failure stays cached for the run.
+fn settle<T>(
+    slot: &OnceLock<Option<T>>,
+    built: Option<T>,
+    deferred: Option<crate::memguard::Deferral>,
+) -> BuildOutcome {
+    if built.is_none() && let Some(reason) = deferred {
+        return BuildOutcome::Deferred(reason);
     }
-    slot.set(built).is_ok()
+    let outcome = if built.is_some() { BuildOutcome::Ready } else { BuildOutcome::Failed };
+    let result = slot.set(built);
+    debug_assert!(result.is_ok(), "a serialized build settles only once");
+    outcome
 }
 
 impl Pending {
     /// Whether a compile the memory guard put off waits for its time to be
     /// tried again.
     fn retry_waits(&self) -> bool {
-        let at = self.retry_at.load(Ordering::Relaxed);
+        let at = self.retry_at.load(Ordering::Acquire);
         at != 0 && crate::host::now_ms() < at
+    }
+
+    /// Do not requeue repeatedly at the same low commit level. The compiler's
+    /// own admission gate still checks the size of the next attempt.
+    fn retry_eligible(&self) -> bool {
+        if self.retry_waits() {
+            return false;
+        }
+        let minimum = self.retry_commit_floor.load(Ordering::Acquire);
+        if minimum != 0 && crate::memguard::figures_now().is_some_and(|f| f.free_commit < minimum) {
+            self.retry_at.fetch_max(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Release);
+            return false;
+        }
+        true
     }
 
     /// The build was put off for the PC's low memory: queued again by the next
     /// ask after [`RETRY_AFTER_MS`], not recorded as refused.
-    fn defer(&self) {
+    fn defer(&self, reason: crate::memguard::Deferral) {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
@@ -458,8 +500,36 @@ impl Pending {
                 "host pipeline not made: the PC is short of memory (memory guard); it is tried again {RETRY_AFTER_MS} ms later, its draws are dropped until then"
             );
         }
-        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Relaxed);
-        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        let minimum = if reason.verdict == crate::memguard::Verdict::Commit {
+            const MIN_RECOVERY: u64 = 64 << 20;
+            let observed = reason.figures.map_or(0, |f| f.free_commit);
+            crate::memguard::floors().commit.max(observed.saturating_add(MIN_RECOVERY))
+        } else {
+            0
+        };
+        self.retry_commit_floor.fetch_max(minimum, Ordering::Release);
+        self.retry_at.store(crate::host::now_ms() + RETRY_AFTER_MS, Ordering::Release);
+        self.deferral_generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn release_deferred_claim(&self) {
+        if self.made.get().is_none() {
+            self.queue_state.store(NOT_QUEUED, Ordering::Release);
+        }
+    }
+
+    fn waiting_on(&self, generation: u64) -> bool {
+        self.made.get().is_none()
+            && self.deferral_generation.load(Ordering::Acquire) == generation
+            && !self.retry_waits()
+    }
+
+    fn wait_for_attempt(&self, generation: u64, budget: Duration) {
+        let (lock, done) = &DONE;
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _span = crate::timeline::span("wait for demanded pipeline");
+        drop(done.wait_timeout_while(held, budget, |_| self.waiting_on(generation))
+            .unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -500,6 +570,31 @@ pub(crate) fn hashes(p: &Pending) -> String {
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static RETRIES: AtomicU64 = AtomicU64::new(0);
+static RETRY_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_FAILURES: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static CRITICAL_DROPS: AtomicU64 = AtomicU64::new(0);
+static PEAK_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn recovery_stats() {
+    tracing::info!(
+        commit_deferrals = crate::memguard::COMMIT_DEFERRALS.load(Ordering::Relaxed),
+        driver_out_of_memory = super::refused::DRIVER_OUT_OF_MEMORY.load(Ordering::Relaxed),
+        pso_retries = RETRIES.load(Ordering::Relaxed),
+        pso_successes_after_retry = RETRY_SUCCESSES.load(Ordering::Relaxed),
+        pso_terminal_failures = TERMINAL_FAILURES.load(Ordering::Relaxed),
+        pso_wait_total_us = WAIT_US.load(Ordering::Relaxed),
+        pso_wait_count = WAIT_COUNT.load(Ordering::Relaxed),
+        pso_outstanding = waiting(),
+        pso_queue_depth = waiting().saturating_sub(ACTIVE_BUILDS.load(Ordering::Relaxed)),
+        pso_peak_outstanding = PEAK_OUTSTANDING.load(Ordering::Relaxed),
+        deferred_critical_passes_skipped = CRITICAL_DROPS.load(Ordering::Relaxed),
+        "PSO recovery counters (cumulative; outstanding includes active builds)"
+    );
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -583,12 +678,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
+        let generation = p.deferral_generation.load(Ordering::Acquire);
         let frame = crate::frame::current();
         p.asked_frame.store(frame, Ordering::Relaxed);
         start(p, REQUESTED);
         // (A compile put off for memory is not waited for: nothing makes it
         // until its pause is over.)
-        if !p.retry_waits() {
+        if p.waiting_on(generation) {
             if p.graphics.is_none() && compute_waits() && compute_room(frame) {
                 // Made here, or waited for while a worker makes it.
                 let began = Instant::now();
@@ -596,13 +692,23 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 compute_spent(frame, began.elapsed());
             } else {
                 let frame = crate::frame::current();
-                wait(p, frame);
+                wait(p, frame, generation);
                 if p.graphics.is_some() && p.made.get().is_none() {
                     p.dropped_draws.fetch_add(1, Ordering::Relaxed);
                 }
                 if p.made.get().is_none() {
                     dropped(p, frame);
                 }
+            }
+        }
+        if p.waits_as_screen()
+            && p.made.get().is_none()
+            && p.deferral_generation.load(Ordering::Acquire) != 0
+        {
+            let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+            if !p.critical_deferral_reported.swap(true, Ordering::Relaxed) {
+                CRITICAL_DROPS.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(frame, key = %p.key, scene_input = p.scene_input, "deferred critical PSO pass skipped; a one-shot pass might not be requested again");
             }
         }
     }
@@ -992,7 +1098,7 @@ fn screen_wait_once() -> bool {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Pending, frame: u64, generation: u64) {
     let screen = p.waits_as_screen();
     if screen && p.ran_out.load(Ordering::Relaxed) {
         return;
@@ -1036,24 +1142,17 @@ fn wait(p: &Pending, frame: u64) {
     if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
         boost(p, true);
     }
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        let _span = crate::timeline::span("wait for demanded pipeline");
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    p.wait_for_attempt(generation, left.saturating_sub(started.elapsed()));
     if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
         boost(p, false);
     }
     let waited = started.elapsed().min(left);
+    WAIT_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
     if screen
         && screen_wait_once()
-        && p.made.get().is_none()
+        && waited >= left
+        && p.waiting_on(generation)
         && !p.ran_out.swap(true, Ordering::Relaxed)
     {
         tracing::info!(
@@ -1073,7 +1172,7 @@ fn wait(p: &Pending, frame: u64) {
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
     }
-    if screen && p.made.get().is_none() {
+    if screen && p.waiting_on(generation) {
         let _ = p.screen_dropped.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
     }
     {
@@ -1523,15 +1622,23 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if p.retry_eligible()
+            && p.queue_state.compare_exchange(NOT_QUEUED, MAKING, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        {
             p.make();
+            p.release_deferred_claim();
         }
         return;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() || !p.retry_eligible() {
+        return;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
-            PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let outstanding = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
+            PEAK.fetch_max(outstanding, Ordering::Relaxed);
+            PEAK_OUTSTANDING.fetch_max(outstanding, Ordering::Relaxed);
         }
         // (One woken could be a worker that takes passes over the screen
         // alone: it would leave the pipeline to nobody.)
@@ -1676,7 +1783,9 @@ fn workers() -> bool {
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_add(1, Ordering::Relaxed);
                         }
+                        ACTIVE_BUILDS.fetch_add(1, Ordering::Relaxed);
                         p.make();
+                        ACTIVE_BUILDS.fetch_sub(1, Ordering::Relaxed);
                         p.maker.store(0, Ordering::SeqCst);
                         if !screens_only && !asked_only {
                             GENERAL_BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -1699,7 +1808,9 @@ fn workers() -> bool {
                             queue.compute_now -= usize::from(compute);
                             AVAILABLE.notify_all();
                         }
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                        let drained_queue = WAITING.fetch_sub(1, Ordering::Relaxed) == 1;
+                        p.release_deferred_claim();
+                        if drained_queue {
                             drained();
                         } else {
                             super::library::save_while_busy();
@@ -1876,19 +1987,19 @@ mod tests {
     fn a_compile_put_off_for_memory_is_tried_again_not_recorded() {
         let slot: OnceLock<Option<u32>> = OnceLock::new();
         // Put off for memory: nothing recorded, so a later build still can be.
-        assert!(!settle(&slot, None, true));
+        let deferral = crate::memguard::Deferral { verdict: crate::memguard::Verdict::Commit, figures: None };
+        assert!(matches!(settle(&slot, None, Some(deferral)), BuildOutcome::Deferred(_)));
         assert!(slot.get().is_none());
         // The memory is back: made, and recorded once.
-        assert!(settle(&slot, Some(7), false));
+        assert!(matches!(settle(&slot, Some(7), None), BuildOutcome::Ready));
         assert_eq!(slot.get(), Some(&Some(7)));
-        assert!(!settle(&slot, Some(8), false), "recorded once");
         // A build that gave something is recorded even if a compile of
         // another pipeline was put off on the thread meanwhile.
         let other: OnceLock<Option<u32>> = OnceLock::new();
-        assert!(settle(&other, Some(1), true));
+        assert!(matches!(settle(&other, Some(1), Some(deferral)), BuildOutcome::Ready));
         // The host's own refusal is recorded for the run, as before.
         let own: OnceLock<Option<u32>> = OnceLock::new();
-        assert!(settle(&own, None, false));
+        assert!(matches!(settle(&own, None, None), BuildOutcome::Failed));
         assert_eq!(own.get(), Some(&None));
     }
 
@@ -1905,6 +2016,7 @@ mod tests {
             crate::memguard::refuse_compile("a test", crate::memguard::Verdict::Commit, low);
             None
         });
+        p.release_deferred_claim();
         assert!(p.made.get().is_none(), "not recorded as refused");
         assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED, "the next ask queues it again");
         assert!(p.retry_waits(), "but not at once");
@@ -1917,6 +2029,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(400), "no budget spent waiting for a paused pipeline");
         // The pause is over and the memory is back: the build runs again.
         p.retry_at.store(0, Ordering::Relaxed);
+        p.retry_commit_floor.store(0, Ordering::Relaxed);
         assert!(!p.retry_waits());
         let mut ran = false;
         p.make_with(|| {
@@ -1925,6 +2038,59 @@ mod tests {
         });
         assert!(ran);
         assert!(matches!(p.made.get(), Some(None)), "now recorded (here: the host had no pipeline for no shaders)");
+    }
+
+    #[test]
+    fn a_deferral_releases_all_waiters_and_prevents_a_late_wait() {
+        let p = Pending::new(Vec::new(), None);
+        let generation = p.deferral_generation.load(Ordering::Acquire);
+        let (entered, entry) = std::sync::mpsc::channel();
+        let (finished, exit) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let (p, entered, finished) = (&p, entered.clone(), finished.clone());
+                scope.spawn(move || {
+                    entered.send(()).unwrap();
+                    p.wait_for_attempt(generation, Duration::from_secs(3));
+                    finished.send(()).unwrap();
+                });
+            }
+            for _ in 0..2 {
+                entry.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            p.make_with(|| {
+                crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+                None
+            });
+            for _ in 0..2 {
+                exit.recv_timeout(Duration::from_secs(1)).expect("deferral must wake each waiter");
+            }
+        });
+        p.retry_at.store(0, Ordering::Release);
+        assert!(!p.waiting_on(generation), "a waiter from the old attempt must still exit after backoff");
+    }
+
+    #[test]
+    fn concurrent_build_requests_only_settle_one_attempt_after_recovery() {
+        let p = Pending::new(Vec::new(), None);
+        p.make_with(|| {
+            crate::memguard::refuse_compile("test", crate::memguard::Verdict::Commit, None);
+            None
+        });
+        p.make_with(|| panic!("backoff should prevent immediate re-entry"));
+        p.retry_at.store(0, Ordering::Release);
+        p.retry_commit_floor.store(0, Ordering::Release);
+        let builds = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| p.make_with(|| {
+                    builds.fetch_add(1, Ordering::Relaxed);
+                    None
+                }));
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        assert!(matches!(p.made.get(), Some(None)));
     }
 
     /// A panic after a compile was put off on the thread is a failure of its

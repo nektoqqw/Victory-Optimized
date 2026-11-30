@@ -123,17 +123,27 @@ pub(crate) fn floors() -> Floors {
 
 /// Compiles refused (put off), since the start.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static COMMIT_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Deferral {
+    pub(crate) verdict: Verdict,
+    pub(crate) figures: Option<Figures>,
+}
 
 thread_local! {
     /// Set when a compile on this thread was refused for the PC's memory
     /// ([`take_deferred`]).
-    static DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEFERRED: std::cell::Cell<Option<Deferral>> = const { std::cell::Cell::new(None) };
 }
 
 /// A compile the gate (`crate::compilemem`) did not let start: counted, said
 /// in the log (the first, and every power of two after), and told to the
 /// pipeline's maker, which makes the pipeline again later.
 pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figures>) {
+    if verdict == Verdict::Commit {
+        COMMIT_DEFERRALS.fetch_add(1, Ordering::Relaxed);
+    }
     let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_power_of_two() {
         tracing::warn!(
@@ -145,20 +155,20 @@ pub(crate) fn refuse_compile(what: &str, verdict: Verdict, figures: Option<Figur
             "memory guard: a compile is put off (it is made again later; the process goes on)"
         );
     }
-    DEFERRED.set(true);
+    DEFERRED.set(Some(Deferral { verdict, figures }));
 }
 
 /// Whether a compile on this thread was refused by the guard since the last
 /// call. A pipeline whose compile was refused so is not refused for good: it
 /// is made again later (`pipeline::make`).
-pub(crate) fn take_deferred() -> bool {
-    DEFERRED.replace(false)
+pub(crate) fn take_deferred() -> Option<Deferral> {
+    DEFERRED.replace(None)
 }
 
 /// Whether a compile on this thread was refused since [`take_deferred`]
 /// (looked at, not taken).
 pub(crate) fn deferred() -> bool {
-    DEFERRED.get()
+    DEFERRED.get().is_some()
 }
 
 /// The error a refused compile gives: what the driver itself gives when it
@@ -229,11 +239,11 @@ mod tests {
 
     #[test]
     fn a_compile_refused_for_memory_is_told_to_its_maker_once() {
-        super::take_deferred();
+        let _ = super::take_deferred();
         assert!(!super::deferred());
         super::refuse_compile("a test", Verdict::Commit, figures(GB, 2 * GB));
         assert!(super::deferred(), "looking does not take it");
-        assert!(super::take_deferred(), "refused: told");
-        assert!(!super::take_deferred(), "and taken");
+        assert!(super::take_deferred().is_some(), "refused: told");
+        assert!(super::take_deferred().is_none(), "and taken");
     }
 }

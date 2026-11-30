@@ -14342,6 +14342,7 @@ impl Meter {
                 );
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
+            crate::pipeline::report_pso_recovery();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \

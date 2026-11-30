@@ -536,8 +536,8 @@ mod tests {
         // With nothing running it goes ahead wherever the PC has room; where
         // the PC has none it is put off, and says so.
         let permit = begin("a test");
-        assert_eq!(permit.is_none(), crate::memguard::take_deferred());
+        assert_eq!(permit.is_none(), crate::memguard::take_deferred().is_some());
         drop(permit);
-        assert!(!crate::memguard::take_deferred());
+        assert!(crate::memguard::take_deferred().is_none());
     }
 }
