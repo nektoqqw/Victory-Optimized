@@ -263,12 +263,15 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
-    /// The lowest place for `len` bytes at a multiple of `align`.
-    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
+    /// The free range and lowest aligned start that can hold `len` bytes.
+    fn fit(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        self.0.iter().find_map(|(&start, &size)| {
             let at = start.next_multiple_of(align);
             (at + len <= start + size).then_some((start, size, at))
-        })?;
+        })
+    }
+
+    fn take_fit(&mut self, (start, size, at): (u64, u64, u64), len: u64) -> u64 {
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -276,7 +279,12 @@ impl Ranges {
         if at + len < start + size {
             self.0.insert(at + len, start + size - at - len);
         }
-        Some(at)
+        at
+    }
+
+    fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        let fit = self.fit(len, align)?;
+        Some(self.take_fit(fit, len))
     }
 
     fn give(&mut self, mut start: u64, mut len: u64) {
@@ -399,33 +407,48 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
-        let mut found = None;
-        // The fullest block with room first ([`fullest_first`]), else the
-        // first one with room.
-        let mut order: Vec<usize> = (0..self.blocks.len()).collect();
-        if fullest_first() {
-            order.sort_by_key(|&i| std::cmp::Reverse(self.blocks[i].as_ref().map_or(0, |b| b.held)));
-        }
-        for i in order {
-            if let Some(block) = self.blocks[i].as_mut()
-                && ripe.is(block)
-                && let Some(start) = block.free.take(len, align)
-            {
-                found = Some((i, start));
-                break;
+        let Some((i, fit)) = self.fit_block(len, align, ripe, fullest_first()) else {
+            return Some(None);
+        };
+        let start = self.blocks[i].as_mut()?.free.take_fit(fit, len);
+        self.free_bytes -= len;
+        Some(Some((i, start)))
+    }
+
+    /// Pick the same block as the old stable sorts without allocating or
+    /// sorting a vector under the pool lock. Ties keep the lowest block index.
+    fn fit_block(&self, len: u64, align: u64, ripe: Ripe, fullest: bool) -> Option<(usize, (u64, u64, u64))> {
+        let max_held = BLOCK - len;
+        let mut best = None;
+        let mut best_held = 0;
+        for (i, block) in self.blocks.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_ref()?))) {
+            if block.held > max_held || !ripe.is(block) || (best.is_some() && block.held <= best_held) {
+                continue;
+            }
+            if let Some(fit) = block.free.fit(len, align) {
+                if !fullest || block.held == max_held {
+                    return Some((i, fit));
+                }
+                best = Some((i, fit));
+                best_held = block.held;
             }
         }
-        if found.is_none() && ripe.ahead > 0 {
-            // The one that has been there the longest.
-            let mut unripe: Vec<(u64, usize)> =
-                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
-            unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+        if best.is_some() || ripe.ahead == 0 {
+            return best;
         }
-        if found.is_some() {
-            self.free_bytes -= len;
+
+        // No ripe range fit. Take the oldest unripe block that fits.
+        let mut oldest = u64::MAX;
+        for (i, block) in self.blocks.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_ref()?))) {
+            if block.held > max_held || ripe.is(block) || (best.is_some() && block.made >= oldest) {
+                continue;
+            }
+            if let Some(fit) = block.free.fit(len, align) {
+                best = Some((i, fit));
+                oldest = block.made;
+            }
         }
-        Some(found)
+        best
     }
 
     /// Whether a block may be made now: a failed 64 MiB block must not
@@ -1602,6 +1625,48 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn block_selection_matches_sorted_order_with_holes_and_alignment() {
+        let mut pool = Pool::new(0);
+        for i in 0..96 {
+            let index = pool.add(i, i % 7 + 1);
+            let block = pool.blocks[index].as_mut().unwrap();
+            let first = (i % 5 + 1) * (4 << 10);
+            let second = (i % 32 + 1) * (1 << 20);
+            block.free.take(first, 1).unwrap();
+            block.free.take(second, 64 << 10).unwrap();
+            block.held = first + second;
+        }
+        for index in (0..96).step_by(9) {
+            pool.blocks[index] = None;
+        }
+        for len in [1, 4 << 10, 64 << 10, 1 << 20, BLOCK / 2, BLOCK] {
+            for align in [1, 4 << 10, 64 << 10, 4 << 20] {
+                for ripe in [Ripe::ALL, Ripe { started: 7, finished: 3, ahead: 1 }, Ripe { started: 7, finished: 0, ahead: 1 }] {
+                    for fullest in [false, true] {
+                        let mut order: Vec<_> = pool.blocks.iter().enumerate()
+                            .filter_map(|(i, b)| Some((i, b.as_ref()?)))
+                            .filter(|(_, b)| ripe.is(b))
+                            .collect();
+                        if fullest {
+                            order.sort_by_key(|(_, b)| std::cmp::Reverse(b.held));
+                        }
+                        let fit = |(i, b): (usize, &Block<_>)| Some((i, b.free.fit(len, align)?));
+                        let expected = order.into_iter().find_map(fit).or_else(|| {
+                            if ripe.ahead == 0 { return None; }
+                            let mut all: Vec<_> = pool.blocks.iter().enumerate()
+                                .filter_map(|(i, b)| Some((i, b.as_ref()?)))
+                                .collect();
+                            all.sort_by_key(|&(i, b)| (b.made, i));
+                            all.into_iter().find_map(fit)
+                        });
+                        assert_eq!(pool.fit_block(len, align, ripe, fullest), expected);
+                    }
+                }
+            }
+        }
     }
 
     /// A piece is cut from the fullest block with room, so that a sparse
