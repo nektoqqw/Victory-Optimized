@@ -622,6 +622,36 @@ impl Drop for SyncedHeaps {
 /// null, or went on showing what they showed before.
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
+#[derive(Default)]
+struct SyncScratch {
+    page_bytes: Vec<u8>,
+    changed: Vec<u32>,
+    bits: Vec<u64>,
+}
+
+#[cfg(windows)]
+thread_local! {
+    static SYNC_SCRATCH: std::cell::RefCell<SyncScratch> = const { std::cell::RefCell::new(SyncScratch {
+        page_bytes: Vec::new(),
+        changed: Vec::new(),
+        bits: Vec::new(),
+    }) };
+}
+
+#[cfg(windows)]
+fn with_sync_scratch(f: impl FnOnce(&mut SyncScratch)) {
+    SYNC_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            scratch.page_bytes.clear();
+            scratch.changed.clear();
+            scratch.bits.clear();
+            f(&mut scratch);
+        }
+        Err(_) => f(&mut SyncScratch::default()),
+    });
+}
+
+#[cfg(windows)]
 pub(crate) fn sync_heaps() {
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
@@ -711,11 +741,9 @@ pub(crate) fn sync_heaps() {
         // title's addresses by design.)
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on() && !hooked;
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        crate::land::each_view(true, found.len(), &|n| with_sync_scratch(|scratch| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
+            let SyncScratch { page_bytes, changed, bits } = scratch;
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
@@ -730,7 +758,7 @@ pub(crate) fn sync_heaps() {
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
                     let whole =
-                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
@@ -746,7 +774,7 @@ pub(crate) fn sync_heaps() {
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
                     page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    if !crate::host::read_into(from as *const u8, page_bytes) {
                         continue;
                     }
                     // (A hooked run of marked slots is no page; nor does it ask
@@ -766,18 +794,20 @@ pub(crate) fn sync_heaps() {
                     changed.clear();
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
                     records
                 };
-                for &index in &changed {
+                for &index in changed.iter() {
                     let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
+                    let word = |offset: usize| {
                         records
-                            .get(at + 4 * n..at + 4 * n + 4)
+                            .get(at + offset..at + offset + 4)
                             .and_then(|b| b.try_into().ok())
                             .map_or(0, u32::from_le_bytes)
                     };
-                    if !samplers && word(0) == VIEW_TAG {
+                    let view = word(0) == VIEW_TAG;
+                    let kind = if view && !samplers { word(8) >> KIND_SHIFT } else { 0 };
+                    if !samplers && view {
                         // A draw's own table: the draw makes what it
                         // reads of it (`draw.rs` `tables`).
                         if host.copied_tabled(index, frame) {
@@ -789,7 +819,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if matches!(kind, CONSTANT | PLACED) && host.copied_waits() {
                             host.copied_view_address(index, start + u64::from(index) * step);
                             out.wait.push(index);
                             continue;
@@ -798,16 +828,16 @@ pub(crate) fn sync_heaps() {
                     // No view, in a slot that shows none: nothing to make or
                     // unmake (32,000 of 41,000 a frame on the water, run
                     // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    if !view && host.shows_none(index) {
                         out.nothing += 1;
                         continue;
                     }
                     out.make.push(index);
                     out.kinds[if samplers {
                         3
-                    } else if word(0) != VIEW_TAG {
+                    } else if !view {
                         0
-                    } else if word(2) >> KIND_SHIFT == 0 {
+                    } else if kind == 0 {
                         1
                     } else {
                         2
@@ -815,7 +845,7 @@ pub(crate) fn sync_heaps() {
                 }
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
-        });
+        }));
         drop(copied);
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());

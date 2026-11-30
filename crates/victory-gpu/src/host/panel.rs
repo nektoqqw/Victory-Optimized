@@ -297,13 +297,13 @@ fn pc_lines(pc: Pc) -> [String; 2] {
 const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 
 /// Show the applied mode and, when the backend reports it, the last present count.
-fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
+fn generated(reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
         FramegenReading::Off => "FRAME GEN OFF".to_owned(),
         FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
         FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+            format!("FRAME GEN ON {per}X")
         }
         FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
     }
@@ -345,7 +345,7 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
-        generated(fps, crate::streamline::framegen_reading()),
+        generated(crate::streamline::framegen_reading()),
         rays.to_owned(),
         format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
         format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
@@ -959,13 +959,13 @@ mod tests {
     #[test]
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
-        assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
-        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
-        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
-        assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
+        assert_eq!(generated(Off), "FRAME GEN OFF");
+        assert_eq!(generated(Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
+        assert_eq!(generated(Dlss(Some(0))), "FRAME GEN ON 0X");
+        assert_eq!(generated(Dlss(Some(1))), "FRAME GEN ON 1X");
+        assert_eq!(generated(Dlss(Some(2))), "FRAME GEN ON 2X");
+        assert_eq!(generated(Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
+        assert!(generated(Dlss(Some(6))).len() <= COLUMNS as usize);
     }
 
     /// The upscaling line names DLSS's mode and preset, and fits the box.

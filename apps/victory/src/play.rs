@@ -517,6 +517,7 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
+    restore_dlssg_submission_line(&mut s);
     // For the menu: what it shows as the current choices.
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("VICTORY_MENU_CONSOLE", if series_s { "series-s" } else { "series-x" });
@@ -541,6 +542,19 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
         }
     }
     (s, series_s)
+}
+
+/// Streamline tags resources after their producer submissions. DLSS-G uses
+/// the ordered submission line for that handoff, which requires relay stage 2.
+/// An older saved F1 setting can disable the relay while still enabling FG.
+fn restore_dlssg_submission_line(s: &mut BTreeMap<String, String>) {
+    if s.get("VICTORY_FRAMEGEN").is_none_or(|value| value != "1") {
+        return;
+    }
+    if s.get("VICTORY_RELAY").is_none_or(|value| value != "2") {
+        s.insert("VICTORY_RELAY".into(), "2".into());
+    }
+    s.insert("VICTORY_ASYNC_SUBMIT".into(), "1".into());
 }
 
 /// `year-month-day-hour-minute-second` (UTC) of `seconds` since 1970.
@@ -1758,6 +1772,22 @@ VICTORY_MENU_S_RES=360
         let (s, series_s) = settings(&options(), &parse_menu("VICTORY_MENU_S_RES=540\r\n"), Some(Path::new("x")));
         assert!(!series_s);
         assert_eq!((get(&s, "VICTORY_DLSS_MODE").as_deref(), get(&s, "VICTORY_FSR_PATH")), (Some("quality"), None));
+    }
+
+    #[test]
+    fn saved_relay_off_cannot_disable_the_dlssg_submission_line() {
+        let menu = parse_menu("VICTORY_RELAY=0\nVICTORY_MENU_FRAMEGEN=2\nVICTORY_MENU_FG_TYPE=dlss\n");
+        let (settings, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(settings.get("VICTORY_RELAY").map(String::as_str), Some("2"));
+        assert_eq!(settings.get("VICTORY_ASYNC_SUBMIT").map(String::as_str), Some("1"));
+        assert_eq!(settings.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+    }
+
+    #[test]
+    fn relay_off_is_preserved_without_dlssg() {
+        let menu = parse_menu("VICTORY_RELAY=0\nVICTORY_MENU_FRAMEGEN=0\n");
+        let (settings, _) = settings(&options(), &menu, Some(Path::new("x")));
+        assert_eq!(settings.get("VICTORY_RELAY").map(String::as_str), Some("0"));
     }
 
     #[test]

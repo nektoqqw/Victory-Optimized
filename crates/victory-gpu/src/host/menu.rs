@@ -714,7 +714,7 @@ fn fps_line() -> Option<String> {
     }
     Some(match crate::streamline::shown_per_frame() {
         1 => format!("FPS: {fps:.1}"),
-        per => format!("FPS: {fps:.1}  FG: {:.1}", fps * f64::from(per)),
+        per => format!("RENDER FPS: {fps:.1}  FG: {per}X"),
     })
 }
 

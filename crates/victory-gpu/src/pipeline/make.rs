@@ -957,7 +957,17 @@ fn prefetch() {
             let mut recipes = super::known::recipes(&dir, &wanted);
             // These opening-scene passes can be called only once. Queue their
             // persisted recipes before saturating the driver with ordinary PSOs.
-            recipes.sort_by_cached_key(|(shaders, _)| !scene_input(shaders));
+            recipes.sort_by_cached_key(|(shaders, graphics)| {
+                if scene_input(shaders) {
+                    0
+                } else if graphics.as_ref().is_some_and(|g| g.screen_pass())
+                    && shaders.iter().all(|s| s.stage != "mesh")
+                {
+                    1
+                } else {
+                    2
+                }
+            });
             let described = recipes.len();
             let mut started = 0;
             for (shaders, graphics) in recipes {

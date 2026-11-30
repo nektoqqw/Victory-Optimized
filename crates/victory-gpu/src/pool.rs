@@ -50,7 +50,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let pressure = crate::residency::pressured();
     let host_low = crate::residency::host_room_low();
     let limit = if host_low { SPARE } else { spares(memory, crate::host::keep_freed() && !pressure) };
-    let texture_limit = texture_spares(memory, limit, spare_scale().then(ahead));
+    let texture_limit = local_texture_spares(
+        memory,
+        texture_spares(memory, limit, spare_scale().then(ahead)),
+        SPARES.load(Ordering::Relaxed) == 0,
+    );
     SPARES.store(texture_limit, Ordering::Relaxed);
     let critical = crate::residency::critical_commit();
     let (staging_limit, buffers_limit) = host_spares(limit, pressure, host_low, critical);
@@ -78,6 +82,27 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             stats();
         }
     }
+}
+
+/// Keep no empty local heaps while DXGI reports the process over budget.
+/// Only resume keeping spares when there is room to allocate another heap
+/// without immediately putting the process back under pressure.
+fn local_texture_spares(memory: Option<[u64; 4]>, limit: usize, reclaiming: bool) -> usize {
+    match memory {
+        Some([budget, used, ..]) if budget != 0
+            && (used >= budget || (reclaiming && budget - used < 2 * BLOCK)) => 0,
+        _ => limit,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_empty_local_heaps_stop_being_retained_near_an_exhausted_budget() {
+    let budget = 96 * BLOCK;
+    assert_eq!(local_texture_spares(Some([budget, budget + BLOCK, 0, 0]), 2, false), 0);
+    assert_eq!(local_texture_spares(Some([budget, budget - BLOCK, 0, 0]), 2, true), 0);
+    assert_eq!(local_texture_spares(Some([budget, budget - 2 * BLOCK, 0, 0]), 2, true), 2);
+    assert_eq!(local_texture_spares(None, 2, true), 2);
 }
 
 /// Caps empty texture blocks by the DXGI budget only with VICTORY_SPARE_SCALE=1.
