@@ -236,7 +236,7 @@ const BETWEEN: u64 = 4 << 20;
 const MOST: usize = 12288;
 
 /// The most bytes between two places of one host copy read by one copy into
-/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, off when unset or zero).
+/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, 256 by default, zero disables).
 ///
 /// A frame's 2,000-5,000 fills of constant buffers read some hundreds of
 /// bytes each out of the title's ring, one after the other. The gaps are
@@ -244,7 +244,7 @@ const MOST: usize = 12288;
 /// refresh of the host copy already covers those gaps.
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
-    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *GAP.get_or_init(|| std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256))
 }
 
 /// A range of a host copy that steps read, and where it goes in the buffer
@@ -311,6 +311,19 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
             spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
             end = at + p.len as u64;
             open = mirrored;
+        }
+    }
+    spans
+}
+
+/// Joining may consume alignment padding. Keep the original scratch bound
+/// so forwards and readbacks fit whenever the unjoined submission fit.
+fn bounded_layout(places: &mut [Place], gap: usize) -> Vec<Span> {
+    let spans = lay_out(places, gap);
+    if gap != 0 {
+        let original: u64 = places.iter().map(|p| (p.len as u64).next_multiple_of(256)).sum();
+        if spans.last().is_some_and(|s| s.at + s.len as u64 > original) {
+            return lay_out(places, 0);
         }
     }
     spans
@@ -1647,7 +1660,7 @@ impl Host {
                 to,
             });
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
+        let read_spans = bounded_layout(&mut read_at, join_gap());
         let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
         if end > BETWEEN {
             return Err("too much at once");
@@ -2077,6 +2090,19 @@ mod tests {
         let spans = lay_out(&mut places, usize::MAX);
         assert_eq!(spans.len(), 1);
         laid_out_right(&places, &spans);
+    }
+
+    #[test]
+    fn joined_gpu_reads_stay_inside_the_original_scratch_budget() {
+        let mut consecutive: Vec<_> = (0..128).map(|i| place(7, i * 256, 192, 0, true)).collect();
+        let spans = bounded_layout(&mut consecutive, 256);
+        assert_eq!(spans.len(), 1);
+        laid_out_right(&consecutive, &spans);
+        let mut padded = vec![place(7, 255, 256, 0, false), place(7, 767, 256, 0, false)];
+        let spans = bounded_layout(&mut padded, 256);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(padded[1].at, 256);
+        laid_out_right(&padded, &spans);
     }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
