@@ -30,6 +30,79 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const PHYSICAL_FLOOR_MB: u64 = 1024;
 const COMMIT_FLOOR_MB: u64 = 4096;
+const EMERGENCY_COMMIT_MB: u64 = 1024;
+const EMERGENCY_EXIT: i32 = 75;
+
+/// Opt-in process guard for the measured startup failure. The compile gate
+/// cannot protect ordinary allocations, and the submit sweep stops sampling
+/// when the title stops submitting. Keep this sampler independent of both.
+pub(crate) fn start_watchdog() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let Some(path) = std::env::var_os("VICTORY_COMMIT_WATCHDOG_FILE").filter(|p| !p.is_empty()) else {
+            return;
+        };
+        let file = match std::fs::OpenOptions::new().create_new(true).write(true).open(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                tracing::error!(?path, %error, "cannot open the commit watchdog log");
+                std::process::exit(EMERGENCY_EXIT);
+            }
+        };
+        if let Err(error) = std::thread::Builder::new().name("victory-commit-watchdog".into())
+            .spawn(move || watch_commit(file))
+        {
+            tracing::error!(%error, "cannot start the commit watchdog");
+            std::process::exit(EMERGENCY_EXIT);
+        }
+    });
+}
+
+fn emergency_sample(previous: bool, commit: Option<u64>) -> (bool, bool) {
+    let low = commit.is_some_and(|bytes| bytes <= EMERGENCY_COMMIT_MB << 20);
+    (low, low && previous)
+}
+
+fn watch_commit(mut file: std::fs::File) {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+
+    let began = Instant::now();
+    let mut last_line = None;
+    let mut previous_low = false;
+    let mut peak_commit = 0;
+    let _ = writeln!(file, "elapsed_ms,frame,commit_mib,limit_mib,peak_commit_mib,private_mib,working_mib,psos_outstanding,status");
+    loop {
+        let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+        // SAFETY: the OS writes to the sized structure on this thread.
+        let sampled = unsafe { K32GetPerformanceInfo(&mut info, info.cb) } != 0;
+        let available = sampled.then(|| (info.CommitLimit.saturating_sub(info.CommitTotal) as u64) * info.PageSize as u64);
+        let (low, stop) = emergency_sample(previous_low, available);
+        let mib = |pages: usize| (pages as u64 * info.PageSize as u64) >> 20;
+        let commit = mib(info.CommitTotal);
+        peak_commit = peak_commit.max(commit);
+        if sampled && (low != previous_low || stop || last_line.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(5))) {
+            last_line = Some(Instant::now());
+            let p = crate::compilemem::process_memory();
+            let status = if stop { "emergency_exit" } else if low { "low_commit" } else { "sample" };
+            let _ = writeln!(file, "{},{},{},{},{},{},{},{},{}", began.elapsed().as_millis(),
+                crate::frame::current(), commit, mib(info.CommitLimit), peak_commit,
+                p.private >> 20, p.working >> 20, crate::pipeline::making(), status);
+            if stop {
+                // This file is written directly, outside the async tracing
+                // queue. Do not wait on DLL detach or GPU teardown when a
+                // title thread may already be stuck under memory pressure.
+                use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                // SAFETY: terminate only this process with a conventional exit code.
+                unsafe { TerminateProcess(GetCurrentProcess(), EMERGENCY_EXIT as u32) };
+                std::process::abort();
+            }
+        }
+        previous_low = low;
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
 
 /// What the system says is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +253,15 @@ pub(crate) fn refusal() -> windows::core::Error {
 #[cfg(test)]
 mod tests {
     use super::{Figures, Floors, Verdict, decide, floors_of};
+
+    #[test]
+    fn watchdog_requires_two_consecutive_low_commit_samples() {
+        let at_floor = Some(super::EMERGENCY_COMMIT_MB << 20);
+        assert_eq!(super::emergency_sample(false, at_floor), (true, false));
+        assert_eq!(super::emergency_sample(true, at_floor), (true, true));
+        assert_eq!(super::emergency_sample(true, Some(at_floor.unwrap() + 1)), (false, false));
+        assert_eq!(super::emergency_sample(true, None), (false, false));
+    }
 
     const MB: u64 = 1 << 20;
     const GB: u64 = 1 << 30;

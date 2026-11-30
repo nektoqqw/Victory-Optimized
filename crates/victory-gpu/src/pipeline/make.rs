@@ -1761,12 +1761,15 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
+    worker_count_for(asked, processors, false, false)
 }
 
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool, small_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        // Translation and PSO setup before the driver compile also keep
+        // temporary data live. The adaptive driver gate does not cover them.
+        None if small_ram => 2,
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
@@ -1778,21 +1781,23 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
+        let small_ram = crate::residency::small_host_ram();
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
+            small_ram,
         );
-        tracing::info!(workers, "pipeline workers");
+        let screens = if screens_first() { if small_ram { 1 } else { SCREEN_WORKERS } } else { 0 };
+        tracing::info!(workers, screens, asked_workers = asked_workers(), small_ram, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);
             tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
@@ -2035,10 +2040,11 @@ mod tests {
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count_for(None, 8, true, false), 6);
+        assert_eq!(worker_count_for(None, 16, true, false), 8);
+        assert_eq!(worker_count_for(None, 24, true, false), 8);
+        assert_eq!(worker_count_for(None, 12, true, true), 2);
+        assert_eq!(worker_count_for(Some(12), 8, true, true), 12);
     }
 
     /// A compile the memory guard put off is not recorded as refused: the

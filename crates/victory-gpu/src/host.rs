@@ -1310,6 +1310,7 @@ pub(crate) fn made_aside<T: Send + Sync>(
 }
 
 fn create() -> anyhow::Result<Host> {
+    crate::memguard::start_watchdog();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
