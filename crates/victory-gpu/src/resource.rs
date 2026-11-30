@@ -2195,11 +2195,12 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
         filled,
         counted,
         free_blocks,
-        // Only looked at over budget (issue #1496); a walk of every block's
-        // ranges under the pool's lock otherwise.
-        // ponytail: a scan per over-budget decision; keep a running widest in
-        // pool.rs if it shows in a profile.
-        if memory.is_some_and(|[budget, used, ..]| used >= budget) { crate::pool::texture_widest_free() } else { 0 },
+        // Only a new block needs 64 MiB of card headroom. Near that edge,
+        // check whether the upload already fits in a free pool range.
+        // Above budget the decision rejects before using this value.
+        if memory.is_some_and(|[budget, used, ..]| used < budget && used.saturating_add(64 << 20) >= budget && reserve <= free_blocks) {
+            crate::pool::texture_widest_free()
+        } else { 0 },
     );
     FIRST_UPLOAD_REASONS[why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     why == FirstUpload::Allow
@@ -6923,21 +6924,18 @@ float4 lit() : SV_Target { return 1.0; }
             ),
             super::FirstUpload::Allow
         );
-        // The guard is not gone: a texture that needs a new block and would
-        // take the card past its budget is still refused.
-        let big = blocks + (budget - used) + 1;
-        assert!(big > blocks && used + (big - blocks) >= budget);
+        // The guard is not gone: a new 64 MiB block cannot fit in 32 MiB.
         assert_eq!(
             super::first_upload_decision(
-                Some([budget, used, blocks, buffers]),
-                big,
+                Some([budget, budget - 32 * MIB, 0, buffers]),
+                MIB,
                 false,
                 false,
                 128,
                 filled,
                 counted_new,
-                blocks,
-                blocks
+                0,
+                0
             ),
             super::FirstUpload::WholeCard
         );
@@ -7072,10 +7070,9 @@ float4 lit() : SV_Target { return 1.0; }
             super::first_upload_decision(memory, 0, false, false, 128, ceiling, 0, 0, 0),
             super::FirstUpload::FilledCeiling
         );
-        // 880 MiB past the 6,172 MiB in use needs a new block and reaches the
-        // 7,051 MiB budget; a byte that fits in free blocks would not.
+        // A 1 MiB texture needs a new 64 MiB block with only 51 MiB left.
         assert_eq!(
-            super::first_upload_decision(memory, 880 * MIB, false, false, 128, 0, 0, 0, 0),
+            super::first_upload_decision(Some([budget, 7000 * MIB, 0, 0]), MIB, false, false, 128, 0, 0, 0, 0),
             super::FirstUpload::WholeCard
         );
         assert_eq!(

@@ -244,8 +244,6 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
-    // Let an 8 GiB card keep more room for targets and copies without changing texture quality.
-    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEXTURE MEMORY ROOM", values: &[("", "AUTO"), ("72", "72%"), ("68", "68%"), ("64", "64%")], live: false },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_CONTROLS", label: "CONTROLS", values: &[("", "AUTO"), ("keyboard", "KEYBOARD"), ("gamepad", "GAMEPAD"), ("dualsense", "DUALSENSE (NATIVE)")], live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
@@ -260,6 +258,8 @@ const ITEMS: &[Item] = &[
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
     // In place of SERIES X PICTURE when CONSOLE is Series S.
     Item { var: S_RES, label: "SERIES S PICTURE", values: &[("720", "1280X720 (THE GAME)"), ("626", "1113X626"), ("540", "960X540"), ("360", "640X360 (FASTEST)")], live: false },
+    // Let an 8 GiB card keep more room for targets and copies without changing texture quality.
+    Item { var: "VICTORY_TEXTURE_ROOM_PERCENT", label: "TEXTURE MEMORY ROOM", values: &[("", "AUTO"), ("72", "72%"), ("68", "68%"), ("64", "64%")], live: false },
     // The layer's switches.
     // AUTO = what NVIDIA's own override recommends per the mode the picture
     // is actually upscaled at (M for performance, L for ultra performance,
@@ -340,6 +340,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_TEXTURE_ROOM_PERCENT" => [
+            "LIMITS ORDINARY TEXTURE UPLOADS TO A SHARE OF CARD MEMORY.",
+            "LOWER VALUES LEAVE MORE ROOM FOR TARGETS AND COPIES.",
+            "TEXTURES WAIT FOR ROOM. THEIR QUALITY IS NOT REDUCED.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
