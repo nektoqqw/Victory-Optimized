@@ -620,6 +620,9 @@ fn main() -> Result<()> {
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
         let done = play::prepare(options).and_then(|ready| {
+            if !play::warm_recovery()? {
+                return Ok(());
+            }
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");

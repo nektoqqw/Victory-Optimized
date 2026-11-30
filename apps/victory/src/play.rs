@@ -318,6 +318,26 @@ pub(crate) fn preload(exe: &Path) {
     }
 }
 
+/// Recover PSOs missed during a previous scene load while the title's
+/// allocations are absent. Inherit the effective play translation settings.
+pub(crate) fn warm_recovery() -> Result<bool> {
+    let Some(keys) = std::env::var_os("VICTORY_RECOVERY_KEYS_FILE") else {
+        return Ok(true);
+    };
+    let mut warm = std::process::Command::new(std::env::current_exe()?);
+    warm.args(["warm", "--used", "--jobs", "1"])
+        .env("VICTORY_WARM_SHARED", "1")
+        .env("VICTORY_WARM_LIBRARY_THREADS", "1")
+        .env("VICTORY_WARM_RECOVERY_KEYS", keys)
+        .env_remove("VICTORY_LOG_FILE");
+    if let Some(path) = std::env::var_os("VICTORY_COMMIT_WATCHDOG_FILE") {
+        warm.env("VICTORY_COMMIT_WATCHDOG_FILE", PathBuf::from(path).with_extension("warm.csv"));
+    }
+    let status = warm.status().context("starting the recovery pipeline warmup")?;
+    anyhow::ensure!(status.success(), "recovery pipeline warmup failed ({status})");
+    Ok(!std::env::var_os("VICTORY_RECOVERY_WARM_ONLY").is_some_and(|v| v == "1"))
+}
+
 /// `path` without the verbatim prefix `fs::canonicalize` gives it on Windows:
 /// `\\?\C:\x` becomes `C:\x`, and a network share's `\\?\UNC\server\share\x`
 /// (or a mapped drive's) becomes `\\server\share\x`.
