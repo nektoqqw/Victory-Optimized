@@ -138,6 +138,9 @@ std::arch::global_asm!(
     ".globl victory_safe_changed_at",
     ".globl victory_safe_changed_after",
     ".globl victory_safe_changed_failed",
+    ".globl victory_safe_changed_pair_at",
+    ".globl victory_safe_changed_pair_after",
+    ".globl victory_safe_changed_scalar",
     // rcx title memory, rdx what was last seen there, r8 records of 32
     // bytes, r9 a bit per record (zeroed by the caller): each record of
     // title memory is read once; where it differs from the one last seen it
@@ -145,6 +148,39 @@ std::arch::global_asm!(
     // be read (where one could not, those before it are done).
     "victory_safe_changed:",
     "xor r10d, r10d",
+    // Most pairs are unchanged. One branch and one index update per pair.
+    "5:",
+    "cmp r8, 2",
+    "jb 7f",
+    "victory_safe_changed_pair_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "vmovdqu ymm1, ymmword ptr [rcx + 32]",
+    "victory_safe_changed_pair_after:",
+    "vpxor ymm2, ymm0, ymmword ptr [rdx]",
+    "vpxor ymm3, ymm1, ymmword ptr [rdx + 32]",
+    "vpor ymm4, ymm2, ymm3",
+    "vptest ymm4, ymm4",
+    "jz 6f",
+    "vptest ymm2, ymm2",
+    "jz 8f",
+    "vmovdqu ymmword ptr [rdx], ymm0",
+    "bts qword ptr [r9], r10",
+    "8:",
+    "vptest ymm3, ymm3",
+    "jz 6f",
+    "vmovdqu ymmword ptr [rdx + 32], ymm1",
+    "lea r11, [r10 + 1]",
+    "bts qword ptr [r9], r11",
+    "6:",
+    "add rcx, 64",
+    "add rdx, 64",
+    "add r10, 2",
+    "sub r8, 2",
+    "jmp 5b",
+    "7:",
+    // On a pair-load fault, retry this pair one record at a time so
+    // any readable prefix is still published.
+    "victory_safe_changed_scalar:",
     "test r8, r8",
     "jz 3f",
     "2:",
@@ -161,8 +197,8 @@ std::arch::global_asm!(
     "add rcx, 32",
     "add rdx, 32",
     "inc r10",
-    "cmp r10, r8",
-    "jb 2b",
+    "dec r8",
+    "jnz 2b",
     "3:",
     "vzeroupper",
     "mov eax, 1",
@@ -190,6 +226,9 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_changed_pair_at();
+    fn victory_safe_changed_pair_after();
+    fn victory_safe_changed_scalar();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -416,6 +455,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
     }
+    let (from, to) = (victory_safe_changed_pair_at as *const () as usize, victory_safe_changed_pair_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_changed_scalar as *const () as usize);
+    }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
 }
@@ -497,18 +540,19 @@ mod tests {
         // SAFETY: as above.
         assert!(unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
         assert!(bits.iter().all(|&b| b == 0));
-        // The second page is not there: records 0 and 200 (on the third) differ.
-        for n in [0usize, 200] {
+        // Start one record in so the second load of a pair crosses into the
+        // absent page. The readable first record of that pair still lands.
+        for n in [1usize, 127, 200] {
             seen[n * 32] ^= 0x22;
         }
         // SAFETY: a page of our allocation.
         unsafe { VirtualFree(pages.0.add(4096).cast(), 4096, MEM_DECOMMIT) };
         let mut bits = vec![0u64; records.div_ceil(64)];
         // SAFETY: as above; the page that is not there fails the call.
-        assert!(!unsafe { changed(pages.0, seen.as_mut_ptr(), records, &mut bits) });
-        let found: Vec<usize> = (0..records).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
-        assert_eq!(found, [0]);
-        assert_eq!(seen[..32], title[..32]);
+        assert!(!unsafe { changed(pages.0.add(32), seen.as_mut_ptr().add(32), records - 1, &mut bits) });
+        let found: Vec<usize> = (0..records - 1).filter(|n| bits[n / 64] >> (n % 64) & 1 != 0).collect();
+        assert_eq!(found, [0, 126]);
+        assert_eq!(seen[..4096], title[..4096]);
         assert_ne!(seen[200 * 32..201 * 32], title[200 * 32..201 * 32]);
     }
 
