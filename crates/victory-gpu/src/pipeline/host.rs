@@ -1367,6 +1367,37 @@ fn root_signature_in(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn material_pipeline_keys_distinguish_blend_depth_and_mrt_state() {
+        let base = super::GraphicsState::default();
+        let original = base.describe();
+        let changes: &[fn(&mut super::GraphicsState)] = &[
+            |g| g.blend.RenderTarget[0].BlendEnable = true.into(),
+            |g| g.blend.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA,
+            |g| g.blend.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA,
+            |g| g.blend.RenderTarget[0].RenderTargetWriteMask = 7,
+            |g| g.blend.IndependentBlendEnable = true.into(),
+            |g| g.blend.RenderTarget[1].BlendEnable = true.into(),
+            |g| g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO,
+            |g| g.depth.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            |g| g.depth_bounds = true,
+            |g| g.targets.NumRenderTargets = 2,
+            |g| g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            |g| g.targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT,
+            |g| g.samples.Count = 4,
+            |g| g.sample_mask = 0xff,
+            |g| g.rasterizer.CullMode = D3D12_CULL_MODE_FRONT,
+        ];
+        let mut keys = std::collections::HashSet::new();
+        for change in changes {
+            let mut state = super::GraphicsState::default();
+            change(&mut state);
+            let description = state.describe();
+            assert_ne!(description, original);
+            let key = super::super::library::name("graphics", b"synthetic root", &[b"synthetic vs", b"synthetic ps"], &description);
+            assert!(keys.insert(key), "distinct material state must not alias");
+        }
+    }
     use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
