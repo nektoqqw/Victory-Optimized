@@ -902,6 +902,14 @@ fn prefetch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
+/// On a 16 GiB host, only one-shot scene producers and final screen passes
+/// are useful to queue before the title asks for them. The other recipes
+/// remain in the book and are started on first use. This leaves driver
+/// compilation room for a demanded pipeline during scene loading.
+fn prefetch_candidate(small_ram: bool, scene: bool, screen: bool) -> bool {
+    !small_ram || scene || screen
+}
+
 #[derive(Default)]
 struct PendingByKey {
     live: std::collections::HashMap<String, Weak<Pending>>,
@@ -921,7 +929,9 @@ static PENDING_BY_KEY: Mutex<Option<PendingByKey>> = Mutex::new(None);
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    let keep = prefetch_on() && super::library::wanted_early(&p.key);
+    let keep = prefetch_on()
+        && prefetch_candidate(crate::residency::small_host_ram(), p.scene_input, p.screen)
+        && super::library::wanted_early(&p.key);
     let mut map = PENDING_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_default();
     let key = p.key.clone();
@@ -969,8 +979,15 @@ fn prefetch() {
                 }
             });
             let described = recipes.len();
+            let small_ram = crate::residency::small_host_ram();
             let mut started = 0;
             for (shaders, graphics) in recipes {
+                let scene = scene_input(&shaders);
+                let screen = graphics.as_ref().is_some_and(|g| g.screen_pass())
+                    && shaders.iter().all(|s| s.stage != "mesh");
+                if !prefetch_candidate(small_ram, scene, screen) {
+                    continue;
+                }
                 let p = adopt(Pending::new(shaders, graphics));
                 if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
                     started += 1;
@@ -981,6 +998,7 @@ fn prefetch() {
                 wanted = wanted.len(),
                 described,
                 started,
+                small_ram,
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
             );
@@ -1001,7 +1019,9 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    let wanted = super::library::wanted_early(&p.key)
+        && prefetch_candidate(crate::residency::small_host_ram(), p.scene_input, screen);
+    if !p.shaders.is_empty() && (p.scene_input || screen || wanted) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -2045,6 +2065,14 @@ mod tests {
         assert_eq!(worker_count_for(None, 24, true, false), 8);
         assert_eq!(worker_count_for(None, 12, true, true), 2);
         assert_eq!(worker_count_for(Some(12), 8, true, true), 12);
+    }
+
+    #[test]
+    fn small_host_prefetch_keeps_scene_producers_and_screen_passes() {
+        assert!(prefetch_candidate(true, true, false));
+        assert!(prefetch_candidate(true, false, true));
+        assert!(!prefetch_candidate(true, false, false));
+        assert!(prefetch_candidate(false, false, false));
     }
 
     /// A compile the memory guard put off is not recorded as refused: the
