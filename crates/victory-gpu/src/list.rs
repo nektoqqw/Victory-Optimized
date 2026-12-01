@@ -345,6 +345,19 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// The sweep's existing warm reserve also caps returns while commit is
+/// critical. Otherwise every completed loading batch refills the 512-list
+/// cache between sweeps, retaining command allocator high-water memory just
+/// when the next scene needs it. Required/recording/in-flight lists are not
+/// in this cache and are never touched here.
+#[cfg(windows)]
+const IDLE_WARM: usize = 16;
+
+#[cfg(windows)]
+fn idle_limit(critical: bool) -> (usize, u64) {
+    if critical { (IDLE_WARM, 0) } else { IDLE_MOST }
+}
+
 /// For the memory bench (`crate::host::membench`): the host lists idle in
 /// [`IDLE`] and the scratch bytes they keep.
 #[cfg(all(windows, test))]
@@ -357,20 +370,37 @@ pub(crate) fn idle() -> (usize, u64) {
 /// reserve stay reusable; only reset, GPU-complete lists are in IDLE.
 #[cfg(windows)]
 pub(crate) fn trim_idle(now: u64) {
-    const WARM: usize = 16;
+    trim_idle_to(now, crate::residency::critical_commit());
+}
+
+#[cfg(windows)]
+pub(crate) fn trim_idle_to(now: u64, critical: bool) {
     const REST_MS: u64 = 2_000;
     let retired = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         // Share the upstream age calculation; pressure adds a warm reserve.
-        let n = stale(idle.0.iter().map(|entry| entry.2), now, REST_MS)
-            .min(idle.0.len().saturating_sub(WARM));
-        let retired: Vec<Idle> = idle.0.drain(..n).collect();
+        let n = idle_trim_count(idle.0.iter().map(|entry| entry.2), idle.0.len(), now, REST_MS, critical);
+        let mut retired: Vec<Idle> = idle.0.drain(..n).collect();
+        if critical {
+            // Scratch still attached with VICTORY_SCRATCH_POOL=0 is unused
+            // too. Do not retain it merely to preserve a warm allocator.
+            let kept = std::mem::take(&mut idle.0);
+            for entry in kept {
+                if entry.1 != 0 { retired.push(entry); } else { idle.0.push(entry); }
+            }
+        }
         idle.1 -= retired.iter().map(|entry| entry.1).sum::<u64>();
         retired
     };
     TRIMMED_LISTS.fetch_add(retired.len() as u64, std::sync::atomic::Ordering::Relaxed);
     // Releasing D3D12 objects and returning scratch must not hold the pool lock.
     drop(retired);
+}
+
+#[cfg(windows)]
+fn idle_trim_count(ages: impl Iterator<Item = u64>, len: usize, now: u64, rest: u64, critical: bool) -> usize {
+    let excess = len.saturating_sub(IDLE_WARM);
+    if critical { excess } else { stale(ages, now, rest).min(excess) }
 }
 
 // Idle-list trim: memory stack by skornuta (skornuta/victory-memory-stack 57fb136, GPL-3.0),
@@ -462,6 +492,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         }
         return;
     }
+    let critical = crate::residency::critical_commit();
+    let limit = idle_limit(critical);
+    if critical { trim_idle_to(crate::host::now_ms(), true); }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -469,7 +502,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit.0 {
             // Its submission has run: its prelude and read-backs serve another list.
             host.give_prelude();
             host.recycle_read_backs();
@@ -480,7 +513,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit.0 && idle.1.saturating_add(bytes) <= limit.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -4071,6 +4104,18 @@ mod tests {
         assert_eq!(stale(std::iter::empty(), 1000, 100), 0);
         // A clock that reads earlier than a push does not make it stale.
         assert_eq!(stale([2000u64].into_iter(), 1000, 100), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn critical_commit_reclaims_recent_idle_lists_and_bounds_returns() {
+        // A transition spike has just completed. Age alone would retain all
+        // of it for two seconds, even though no GPU command needs it now.
+        assert_eq!(idle_trim_count(std::iter::repeat_n(1000, 512), 512, 1000, 2000, false), 0);
+        assert_eq!(idle_trim_count(std::iter::repeat_n(1000, 512), 512, 1000, 2000, true), 496);
+        assert_eq!(idle_trim_count(std::iter::repeat_n(1000, 8), 8, 1000, 2000, true), 0);
+        assert_eq!(idle_limit(true), (IDLE_WARM, 0));
+        assert_eq!(idle_limit(false), IDLE_MOST);
     }
 
     /// What barrier groups say of unordered access, from the access before
