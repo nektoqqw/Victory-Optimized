@@ -314,6 +314,14 @@ struct Calls {
     reflex_on: bool,
 }
 
+/// A failed evaluation must not commit a new history configuration. The
+/// next successful frame still has to discard the incompatible old history.
+fn reset_upscale_history(previous: Option<(u32, [u32; 2], [u32; 2])>,
+    current: (u32, [u32; 2], [u32; 2]), camera_cut: bool) -> bool
+{
+    camera_cut || previous != Some(current)
+}
+
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
     last: None,
@@ -1894,7 +1902,9 @@ pub(crate) fn submitted(id: u64, camera: Option<fsr::camera::Recording>) {
 /// title's list is now). Whether it recorded anything.
 fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     let Some(plan) = PLAN.get() else { return false };
-    let camera = up.camera;
+    // Keep diagnostics and the SR evaluation in the same canonical distance
+    // convention as the constants sent to Streamline.
+    let camera = up.camera.planes_in_order();
     let fail = |why: &str| {
         FAILED.fetch_add(1, Relaxed);
         tracing::warn!(id, "DLSS: the upscaling was not recorded: {why} (the output keeps what it had)");
@@ -2139,10 +2149,11 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         return Err(format!("slDLSSSetOptions: {} ({code})", abi::result_name(code)));
     }
     let changed = calls.last != Some((mode, camera.render, output));
-    calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, plan.asked.preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    constants.reset = abi::boolean(reset_upscale_history(calls.last,
+        (mode, camera.render, output), camera.reset));
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -2173,6 +2184,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let Some(over_budget) = evaluated(code) else {
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     };
+    calls.last = Some((mode, camera.render, output));
     if let Some(began) = began {
         spent(T_UPSCALE, began);
     }
@@ -3392,6 +3404,23 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporal_history_resets_for_first_use_cut_and_configuration_changes() {
+        let base = (1, [1280, 720], [1920, 1080]);
+        assert!(reset_upscale_history(None, base, false));
+        assert!(!reset_upscale_history(Some(base), base, false));
+        assert!(reset_upscale_history(Some(base), base, true));
+        assert!(reset_upscale_history(Some(base), (2, base.1, base.2), false));
+        assert!(reset_upscale_history(Some(base), (1, [960, 540], base.2), false));
+        assert!(reset_upscale_history(Some(base), (1, base.1, [2560, 1440]), false));
+        // A failed attempt leaves the previous successful configuration
+        // unchanged: retry still requests a reset, and only success commits it.
+        let new = (2, [960, 540], base.2);
+        assert!(reset_upscale_history(Some(base), new, false));
+        assert!(reset_upscale_history(Some(base), new, false));
+        assert!(!reset_upscale_history(Some(new), new, false));
+    }
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
