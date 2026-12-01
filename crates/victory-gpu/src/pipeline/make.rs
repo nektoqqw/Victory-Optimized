@@ -596,9 +596,10 @@ static WAIT_US: AtomicU64 = AtomicU64::new(0);
 static WAIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static CRITICAL_DROPS: AtomicU64 = AtomicU64::new(0);
 static PEAK_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
+pub(super) static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn recovery_stats() {
+    crate::streaming::log();
     tracing::info!(
         commit_deferrals = crate::memguard::COMMIT_DEFERRALS.load(Ordering::Relaxed),
         driver_out_of_memory = super::refused::DRIVER_OUT_OF_MEMORY.load(Ordering::Relaxed),
@@ -902,6 +903,14 @@ fn prefetch_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_PREFETCH").is_none_or(|v| v != "0"))
 }
 
+/// On a 16 GiB host, only one-shot scene producers and final screen passes
+/// are useful to queue before the title asks for them. The other recipes
+/// remain in the book and are started on first use. This leaves driver
+/// compilation room for a demanded pipeline during scene loading.
+fn prefetch_candidate(small_ram: bool, scene: bool, screen: bool) -> bool {
+    !small_ram || scene || screen
+}
+
 #[derive(Default)]
 struct PendingByKey {
     live: std::collections::HashMap<String, Weak<Pending>>,
@@ -921,7 +930,9 @@ static PENDING_BY_KEY: Mutex<Option<PendingByKey>> = Mutex::new(None);
 /// (RTX 3060). Started from the book at the title's first pipeline, they
 /// are loaded during the logos and the menu.
 pub(crate) fn adopt(p: Pending) -> Arc<Pending> {
-    let keep = prefetch_on() && super::library::wanted_early(&p.key);
+    let keep = prefetch_on()
+        && prefetch_candidate(crate::residency::small_host_ram(), p.scene_input, p.screen)
+        && super::library::wanted_early(&p.key);
     let mut map = PENDING_BY_KEY.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_default();
     let key = p.key.clone();
@@ -969,8 +980,15 @@ fn prefetch() {
                 }
             });
             let described = recipes.len();
+            let small_ram = crate::residency::small_host_ram();
             let mut started = 0;
             for (shaders, graphics) in recipes {
+                let scene = scene_input(&shaders);
+                let screen = graphics.as_ref().is_some_and(|g| g.screen_pass())
+                    && shaders.iter().all(|s| s.stage != "mesh");
+                if !prefetch_candidate(small_ram, scene, screen) {
+                    continue;
+                }
                 let p = adopt(Pending::new(shaders, graphics));
                 if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED && p.made.get().is_none() {
                     started += 1;
@@ -981,6 +999,7 @@ fn prefetch() {
                 wanted = wanted.len(),
                 described,
                 started,
+                small_ram,
                 ms = began.elapsed().as_millis() as u64,
                 "the early list's pipelines started from the book (VICTORY_PIPELINE_PREFETCH=0: not)"
             );
@@ -1001,7 +1020,9 @@ fn early_start(p: &Arc<Pending>) {
         return;
     }
     let screen = p.screen && screens_first() && screen_early();
-    if !p.shaders.is_empty() && (p.scene_input || screen || super::library::wanted_early(&p.key)) {
+    let wanted = super::library::wanted_early(&p.key)
+        && prefetch_candidate(crate::residency::small_host_ram(), p.scene_input, screen);
+    if !p.shaders.is_empty() && (p.scene_input || screen || wanted) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -1761,12 +1782,15 @@ fn next(screens_only: bool, asked_only: bool) -> Arc<Pending> {
 /// 64), else two thirds of the logical processors, 2 to 16. They run below the
 /// title's own threads, and a cold cache queues hundreds at once.
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
+    worker_count_for(asked, processors, false, false)
 }
 
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool, small_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        // Translation and PSO setup before the driver compile also keep
+        // temporary data live. The adaptive driver gate does not cover them.
+        None if small_ram => 2,
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
@@ -1778,21 +1802,23 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         crate::indirect::early();
+        let small_ram = crate::residency::small_host_ram();
         let workers = worker_count_for(
             std::env::var("VICTORY_PIPELINE_WORKERS")
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
+            small_ram,
         );
-        tracing::info!(workers, "pipeline workers");
+        let screens = if screens_first() { if small_ram { 1 } else { SCREEN_WORKERS } } else { 0 };
+        tracing::info!(workers, screens, asked_workers = asked_workers(), small_ram, "pipeline workers");
         GENERAL_WORKERS.store(workers, Ordering::Relaxed);
         if compute_kept() > 0 {
             let cap = workers.saturating_sub(compute_kept()).max(1);
             tracing::info!(cap, "workers for compute pipelines no draw asked for (VICTORY_COMPUTE_KEEP)");
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).early_compute_cap = cap;
         }
-        let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens + asked_workers() {
             let screens_only = (workers..workers + screens).contains(&i);
             let asked_only = i >= workers + screens;
@@ -2035,10 +2061,19 @@ mod tests {
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        assert_eq!(worker_count_for(None, 8, true, false), 6);
+        assert_eq!(worker_count_for(None, 16, true, false), 8);
+        assert_eq!(worker_count_for(None, 24, true, false), 8);
+        assert_eq!(worker_count_for(None, 12, true, true), 2);
+        assert_eq!(worker_count_for(Some(12), 8, true, true), 12);
+    }
+
+    #[test]
+    fn small_host_prefetch_keeps_scene_producers_and_screen_passes() {
+        assert!(prefetch_candidate(true, true, false));
+        assert!(prefetch_candidate(true, false, true));
+        assert!(!prefetch_candidate(true, false, false));
+        assert!(prefetch_candidate(false, false, false));
     }
 
     /// A compile the memory guard put off is not recorded as refused: the

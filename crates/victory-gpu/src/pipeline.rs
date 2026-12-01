@@ -611,6 +611,18 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+// These counters are read by the memory watchdog even if a submit stalls.
+#[cfg(windows)]
+pub(crate) fn memory_sample() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        make::waiting(),
+        make::ACTIVE_BUILDS.load(Relaxed),
+        library::MADE.load(Relaxed),
+        library::LOADED.load(Relaxed),
+    ]
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

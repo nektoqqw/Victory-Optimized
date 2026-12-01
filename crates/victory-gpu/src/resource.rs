@@ -2063,6 +2063,11 @@ pub(crate) fn object_texture_bytes(this: This) -> Option<u64> {
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
+    // The pool allocates local texture memory in 64 MiB blocks. Keep a
+    // block of physical headroom even when an explicit copy limit is set.
+    if memory.is_some_and(|[budget, used, ..]| used.saturating_add(64 << 20) >= budget) {
+        return false;
+    }
     let limit = texture_budget_limit();
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
@@ -2215,7 +2220,7 @@ pub(crate) enum FirstUpload {
     /// the 72% line with the first-upload allowance (never past 80%).
     FilledCeiling,
     /// The title's whole card use, including render targets and buffer
-    /// copies, plus this upload, reached the card's budget.
+    /// copies, reached the budget or a new 64 MiB block would cross it.
     WholeCard,
 }
 
@@ -2239,6 +2244,18 @@ fn first_upload_decision(
     free_blocks: u64,
     widest_free: u64,
 ) -> FirstUpload {
+    if memory.is_some_and(|[budget, used, ..]| used >= budget) {
+        return FirstUpload::WholeCard;
+    }
+    // `room_ok` is a batch-level snapshot, not permission for an arbitrarily
+    // large next allocation. Resources larger than a pool block use their
+    // own committed allocation, so charge at least their full footprint.
+    let needs_new_block = reserve > widest_free || reserve > free_blocks;
+    if reserve > 0 && needs_new_block
+        && memory.is_some_and(|[budget, used, ..]| used.saturating_add(reserve.max(64 << 20)) >= budget)
+    {
+        return FirstUpload::WholeCard;
+    }
     if room_ok {
         return FirstUpload::Allow;
     }
@@ -2279,11 +2296,12 @@ fn first_upload_decision(
     // 14,767 MiB budget with 16 MiB "free": each small first upload fit that
     // sum and was allowed (71,820, none refused at the whole card), though
     // one that finds no usable range makes the pool ask for a new block. So
-    // over budget an upload must fit in a free range that exists now
-    // (`widest_free`).
-    let new_card_bytes = reserve.saturating_sub(free_blocks);
-    let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
-    if needs_new_block && used.saturating_add(new_card_bytes) >= budget {
+    // even below budget an upload must fit in a free range that exists now
+    // (`widest_free`), or leave room for an entire new block.
+    let needs_new_block = reserve > widest_free || reserve > free_blocks;
+    // The pool commits a whole 64 MiB heap for the first piece, not just
+    // the piece's footprint. Charge that commitment before admitting it.
+    if needs_new_block && used.saturating_add(reserve.max(64 << 20)) >= budget {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
@@ -2326,7 +2344,7 @@ fn first_upload_headroom_from(
     // that need a new block. `counted` already had the free blocks taken out,
     // so charging `reserve` against it a second time shut the window whenever
     // a new scene made the target reserve come back.
-    let whole_card = budget.saturating_sub(used).saturating_add(free_blocks);
+    let whole_card = if used >= budget { 0 } else { budget - used + free_blocks };
     ceiling
         .saturating_sub(filled.saturating_add(reserve))
         .min(whole_card.saturating_sub(reserve))
@@ -6934,12 +6952,10 @@ float4 lit() : SV_Target { return 1.0; }
         );
     }
 
-    /// The 00:47:46 line of the latest retest: the card was already over its
-    /// budget, but 893 MiB of the texture heaps were free. Small first uploads
-    /// were refused at the whole-card budget in that window while their faces
-    /// drew black, though a placed texture would not have grown the card's use.
+    /// The card was already over budget, but the pool reported 893 MiB free.
+    /// That number includes ranges still resting and cannot grant admission.
     #[test]
-    fn a_full_card_with_free_texture_blocks_still_admits_faces() {
+    fn a_full_card_with_free_texture_blocks_refuses_new_faces() {
         const MIB: u64 = 1 << 20;
         let budget = 7070 * MIB;
         let used = 7743 * MIB;
@@ -6962,9 +6978,9 @@ float4 lit() : SV_Target { return 1.0; }
                 free_blocks,
                 free_blocks
             ),
-            super::FirstUpload::Allow
+            super::FirstUpload::WholeCard
         );
-        // The window's cap is the free blocks, not zero from `budget - counted`.
+        // A free range cannot grant a new admission after DXGI is over budget.
         let cap = super::first_upload_headroom_from(
             Some([budget, used, 0, 0]),
             reserve,
@@ -6973,7 +6989,7 @@ float4 lit() : SV_Target { return 1.0; }
             counted,
             free_blocks,
         );
-        assert_eq!(cap, free_blocks - reserve);
+        assert_eq!(cap, 0);
     }
 
     /// Issue #1496, the T+16 min line on a 16 GB card: 17,043 MiB in use
@@ -6981,8 +6997,7 @@ float4 lit() : SV_Target { return 1.0; }
     /// in texture copies. That free figure counts pieces still resting
     /// (pool.rs `REST`) and scattered small ranges, so a 256 KiB first upload
     /// "fit" and the pool made a new 64 MiB block for it: 71,820 allowed, 0
-    /// refused at the whole card. Over budget, an upload is admitted only
-    /// into a free range that exists now.
+    /// refused at the whole card. Over budget, no new copy is admitted.
     #[test]
     fn an_over_budget_card_refuses_faces_with_no_free_range_for_them() {
         const MIB: u64 = 1 << 20;
@@ -7005,8 +7020,21 @@ float4 lit() : SV_Target { return 1.0; }
             )
         };
         assert_eq!(decide(64 << 10), super::FirstUpload::WholeCard);
-        // A range it fits in takes no new card memory: still admitted.
-        assert_eq!(decide(reserve), super::FirstUpload::Allow);
+        assert_eq!(decide(reserve), super::FirstUpload::WholeCard);
+    }
+
+    #[test]
+    fn first_upload_charges_a_whole_new_texture_block() {
+        const MIB: u64 = 1 << 20;
+        let budget = 7000 * MIB;
+        let used = budget - 32 * MIB;
+        assert_eq!(
+            super::first_upload_decision(
+                Some([budget, used, 0, 0]), MIB, false, false, 128,
+                1000 * MIB, 0, 0, 0,
+            ),
+            super::FirstUpload::WholeCard
+        );
     }
 
     /// After the stale reserve is gone, the fresh retest still held 25,717
@@ -7063,6 +7091,21 @@ float4 lit() : SV_Target { return 1.0; }
             super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
             super::FirstUpload::Allow
         );
+    }
+
+    #[test]
+    fn a_batch_room_snapshot_cannot_admit_an_oversized_allocation() {
+        const MIB: u64 = 1 << 20;
+        for budget in [4096, 6144, 8192, 24576] {
+            for free in [32, 64, 128, 512, 1024] {
+                for bytes in [1, 64, 128, 512, 1024, 2048] {
+                    let result = super::first_upload_decision(
+                        Some([budget * MIB, (budget - free) * MIB, 0, 0]),
+                        bytes * MIB, true, false, 128, 0, 0, 0, 0);
+                    assert_eq!(result == super::FirstUpload::WholeCard, bytes.max(64) >= free);
+                }
+            }
+        }
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases

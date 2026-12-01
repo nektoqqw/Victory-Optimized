@@ -6288,6 +6288,13 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+fn srgb_cast_supported(own: u32, view: u32, fully_typed: bool) -> bool {
+    const PAIRS: [(u32, u32); 7] = [(29,28), (91,87), (93,88), (72,71), (75,74), (78,77), (99,98)];
+    fully_typed && PAIRS.iter().any(|&(srgb, linear)| {
+        (own == linear && view == srgb) || (own == srgb && view == linear)
+    })
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -6339,6 +6346,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     if let Some(format) = format
         && !typeless
     {
+        // D3D12 OPTIONS3 allows fully typed UNORM/sRGB reinterpretation.
+        // Forcing the resource's format here loses (or adds) sRGB decoding.
+        // UAVs still follow the linear-only rule above.
+        if !unordered && crate::toggled!("VICTORY_SRGB_VIEW_CAST")
+            && srgb_cast_supported(own, view, crate::resource::casting_support().0)
+        {
+            return true;
+        }
         crate::resource::note_cast(
             if unordered { "unordered access" } else { "shader resource" },
             own,
@@ -7324,6 +7339,110 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn srgb_reinterpretation_requires_capability_and_exact_pair() {
+        for &(srgb, linear) in &[(29,28), (91,87), (93,88), (72,71), (75,74), (78,77), (99,98)] {
+            assert!(super::srgb_cast_supported(linear, srgb, true));
+            assert!(super::srgb_cast_supported(srgb, linear, true));
+            assert!(!super::srgb_cast_supported(linear, srgb, false));
+            assert!(!super::srgb_cast_supported(linear, linear, true));
+        }
+        assert!(!super::srgb_cast_supported(41, 42, true));
+        assert!(!super::srgb_cast_supported(28, 91, true));
+    }
+
+    #[test]
+    fn typed_srgb_views_decode_rgb_and_preserve_alpha_on_gpu() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::core::s;
+        const SHADER: &str = r#"
+        Texture2D<float4> linear_view : register(t0);
+        Texture2D<float4> srgb_view : register(t1);
+        RWByteAddressBuffer output : register(u0);
+        [RootSignature("DescriptorTable(SRV(t0, numDescriptors=2)), UAV(u0)")]
+        [numthreads(1,1,1)]
+        void main() {
+            output.Store4(0, asuint(linear_view.Load(int3(0,0,0))));
+            output.Store4(16, asuint(srgb_view.Load(int3(0,0,0))));
+        }"#;
+        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1")).unwrap();
+        for software in [false, true] {
+            let Some(mut h) = WarpHarness::on(software) else { continue };
+            let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            // SAFETY: sized feature query on the harness's live device.
+            unsafe { h.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut caps).cast(), size_of_val(&caps) as u32).unwrap(); }
+            if !caps.CastingFullyTypedFormatSupported.as_bool() { continue; }
+            for own in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB] {
+                // SAFETY: all descriptors, resources and shaders are test-owned
+                // and retained until the harness's submission fence completes.
+                unsafe {
+                    let mut texture: Option<ID3D12Resource> = None;
+                    h.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type:D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC { Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width:1, Height:1, DepthOrArraySize:1, MipLevels:1, Format:own,
+                            SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count:1, Quality:0 },
+                            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture).unwrap();
+                    let texture = texture.unwrap();
+                    let rt: ID3D12DescriptorHeap = h.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type:D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors:1, ..Default::default() }).unwrap();
+                    let rtv = rt.GetCPUDescriptorHandleForHeapStart();
+                    h.device.CreateRenderTargetView(&texture, Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format:DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension:D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default() }), rtv);
+                    h.list.ClearRenderTargetView(rtv, &[0.5, 0.25, 0.75, 0.5], None);
+                    crate::barstat::rb(&h.list, &[crate::host::transition(&texture,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    let views: ID3D12DescriptorHeap = h.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors:2,
+                        Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() }).unwrap();
+                    let step = h.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    for (i, format) in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB].into_iter().enumerate() {
+                        let mut format = format;
+                        assert!(super::fits(&texture, Some(&mut format), false));
+                        assert_eq!(format, if i == 0 { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB });
+                        h.device.CreateShaderResourceView(&texture, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format:format, ViewDimension:D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping:D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous:D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D:D3D12_TEX2D_SRV {
+                                MipLevels:1, ..Default::default() } } }),
+                            D3D12_CPU_DESCRIPTOR_HANDLE {ptr:views.GetCPUDescriptorHandleForHeapStart().ptr + i * step});
+                    }
+                    let root: ID3D12RootSignature = h.device.CreateRootSignature(0, &code).unwrap();
+                    let pso: ID3D12PipelineState = h.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature:std::mem::transmute_copy(&Some(root.clone())),
+                        CS:D3D12_SHADER_BYTECODE { pShaderBytecode:code.as_ptr().cast(), BytecodeLength:code.len() },
+                        ..Default::default() }).unwrap();
+                    let (output, data, gpu) = h.shared_buffer(32);
+                    crate::barstat::rb(&h.list, &[crate::host::transition(&output,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    h.list.SetDescriptorHeaps(&[Some(views.clone())]);
+                    h.list.SetComputeRootSignature(&root);
+                    h.list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                    h.list.SetComputeRootUnorderedAccessView(1, gpu);
+                    h.list.SetPipelineState(&pso);
+                    h.list.Dispatch(1,1,1);
+                    crate::barstat::rb(&h.list, &[crate::host::transition(&output,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+                    h.submit_and_wait();
+                    let got = std::slice::from_raw_parts(data.cast::<f32>(), 8);
+                    let linear = [128.0f32/255.0, 64.0/255.0, 191.0/255.0, 128.0/255.0];
+                    for i in 0..4 {
+                        // Clear quantization at 0.5 may choose either adjacent
+                        // UNORM8 code. Decode the actual stored value, while
+                        // independently checking every channel against the clear.
+                        assert!((got[i]-linear[i]).abs() < 1.01/255.0, "linear {own:?}: {got:?}");
+                        let want = if i == 3 { got[i] } else { ((got[i]+0.055)/1.055).powf(2.4) };
+                        assert!((got[i+4]-want).abs() < 0.003, "sRGB {own:?}: {got:?}");
+                    }
+                    println!("typed sRGB sampling: software={software} resource={own:?} pixels={got:?}");
+                }
+            }
+        }
+    }
     use super::*;
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {

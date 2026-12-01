@@ -311,8 +311,14 @@ impl Camera {
     /// clip-to-previous-clip matrices stay the identity and the camera stands
     /// at the origin looking down +z.
     pub fn constants(&self, jitter_multiplier: [f32; 2], mvec_multiplier: [f32; 2]) -> abi::Constants {
+        // FidelityFX accepts the depth planes in either order. Every
+        // Streamline consumer needs distances in near/far order, including
+        // Super Resolution (the frame-generation caller already ordered
+        // them). A raw far-first camera otherwise constructs an infinite
+        // projection starting at the far plane and reconstructs wrong depth.
+        let camera = self.planes_in_order();
         let aspect = self.render[0].max(1) as f32 / self.render[1].max(1) as f32;
-        let view_to_clip = projection(self.near, self.far, self.fov_y, aspect, self.depth_inverted());
+        let view_to_clip = projection(camera.near, camera.far, self.fov_y, aspect, self.depth_inverted());
         let clip_to_view = invert(&view_to_clip).unwrap_or(IDENTITY);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
@@ -328,8 +334,8 @@ impl Camera {
             camera_up: [0.0, 1.0, 0.0],
             camera_right: [1.0, 0.0, 0.0],
             camera_fwd: [0.0, 0.0, 1.0],
-            camera_near: self.near,
-            camera_far: self.far,
+            camera_near: camera.near,
+            camera_far: camera.far,
             camera_fov: self.fov_y,
             camera_aspect_ratio: aspect,
             motion_vectors_invalid_value: 0.0,
@@ -631,15 +637,89 @@ mod tests {
             (z * m[2][2] + m[3][2]) / (z * m[2][3] + m[3][3])
         };
         assert!((depth(0.15) - 1.0).abs() < 1e-5 && depth(10_000.0).abs() < 1e-5);
-        // As named: an endless range from 10000 on.
-        let wrong = named.constants([1.0, 1.0], [1.0, 1.0]);
-        assert_eq!(wrong.camera_view_to_clip[3][2], 10_000.0);
+        // Calling constants directly is the SR path, not only the FG path
+        // that already orders the camera. It must produce the same projection.
+        let direct = named.constants([1.0, 1.0], [1.0, 1.0]);
+        assert_eq!((direct.camera_near, direct.camera_far), (0.15, 10_000.0));
+        assert_eq!(direct.camera_view_to_clip, c.camera_view_to_clip);
+        assert_eq!(direct.clip_to_camera_view, c.clip_to_camera_view);
         // An endless far plane, or a plane at 0, is left alone.
         let mut endless = camera(FFX_DEPTH_INVERTED);
         (endless.near, endless.far) = (0.15, f32::MAX);
         assert_eq!(endless.planes_in_order(), endless);
         (endless.near, endless.far) = (0.15, 0.0);
         assert_eq!(endless.planes_in_order(), endless);
+    }
+
+    /// Runs the actual matrices sent by the SR path through a compute
+    /// shader. Both conventions reconstruct a range of camera distances;
+    /// passing the console's far-first planes directly must not make every
+    /// nearby point outside the camera's depth range.
+    #[test]
+    fn far_first_camera_depth_reconstructs_on_hardware_and_warp() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::s;
+        const SHADER: &str = r#"
+        cbuffer Camera : register(b0) {
+            row_major float4x4 projection;
+            row_major float4x4 inverse_projection;
+        };
+        RWByteAddressBuffer output : register(u0);
+        [RootSignature("RootConstants(num32BitConstants=32,b0), UAV(u0)")]
+        [numthreads(8,1,1)]
+        void main(uint3 tid : SV_DispatchThreadID) {
+            const float distance[8] = {0.15,0.3,1,2,10,100,1000,10000};
+            float z = distance[tid.x];
+            float4 clip = mul(float4(0,0,z,1), projection);
+            float depth = clip.z/clip.w;
+            float4 view = mul(float4(0,0,depth,1), inverse_projection);
+            output.Store4(tid.x*16, asuint(float4(depth,view.z/view.w,z,1)));
+        }"#;
+        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1")).unwrap();
+        for software in [false, true] {
+            let Some(mut harness) = WarpHarness::on(software) else { continue };
+            for inverted in [false, true] {
+                let mut named = camera(if inverted { FFX_DEPTH_INVERTED } else { 0 });
+                (named.near, named.far) = (10000.0, 0.15);
+                let c = named.constants([1.0; 2], [1.0; 2]);
+                let words: Vec<f32> = c.camera_view_to_clip.into_iter().flatten()
+                    .chain(c.clip_to_camera_view.into_iter().flatten()).collect();
+                let (buffer, bytes, gpu) = harness.shared_buffer(8 * 16);
+                // SAFETY: synthetic shaders and resources are retained through
+                // the submission fence, and the root constants contain 32 floats.
+                unsafe {
+                    let root: ID3D12RootSignature = harness.device.CreateRootSignature(0, &code).unwrap();
+                    let pso: ID3D12PipelineState = harness.device.CreateComputePipelineState(
+                        &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&Some(root.clone())),
+                            CS: D3D12_SHADER_BYTECODE { pShaderBytecode:code.as_ptr().cast(), BytecodeLength:code.len() },
+                            ..Default::default()
+                        }).unwrap();
+                    crate::barstat::rb(&harness.list, &[crate::host::transition(&buffer,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    harness.list.SetComputeRootSignature(&root);
+                    harness.list.SetComputeRoot32BitConstants(0, 32, words.as_ptr().cast(), 0);
+                    harness.list.SetComputeRootUnorderedAccessView(1, gpu);
+                    harness.list.SetPipelineState(&pso);
+                    harness.list.Dispatch(1, 1, 1);
+                    crate::barstat::rb(&harness.list, &[crate::host::transition(&buffer,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+                    harness.submit_and_wait();
+                    let pixels = std::slice::from_raw_parts(bytes.cast::<f32>(), 32);
+                    for pixel in pixels.chunks_exact(4) {
+                        assert!(pixel[0] >= -1e-5 && pixel[0] <= 1.00001,
+                            "depth outside camera range: {pixel:?}");
+                        assert!((pixel[1]-pixel[2]).abs() <= pixel[2] * 0.01,
+                            "wrong reconstructed distance: {pixel:?}");
+                    }
+                    assert!((pixels[0] - if inverted { 1.0 } else { 0.0 }).abs() < 1e-5);
+                    assert!((pixels[28] - if inverted { 0.0 } else { 1.0 }).abs() < 1e-5);
+                    println!("depth reconstruction software={software} reversed={inverted}: near={:?}, far={:?}",
+                        &pixels[..4], &pixels[28..]);
+                }
+            }
+        }
     }
 
     #[test]

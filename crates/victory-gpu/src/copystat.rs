@@ -1308,6 +1308,7 @@ fn log_memory() {
 /// The memory line on the slots the pass over the heap found showing another
 /// copy than the one it brings up to date (`VICTORY_WINDOW_GROW`).
 fn log_heap_elsewhere() {
+    let mb = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
     use crate::draw::{
         HEAP_ELSEWHERE_OUTSIDE, HEAP_ELSEWHERE_SLOTS, HEAP_ELSEWHERE_WHY, HEAP_LOOKS, HEAP_MADE_AGAIN_NULL,
         HEAP_VIEWS_ELSEWHERE, HEAP_VIEWS_STILL_ELSEWHERE,

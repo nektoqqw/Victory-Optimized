@@ -247,6 +247,14 @@ pub(crate) struct Permit {
     id: u64,
 }
 
+/// Serializes optional texture claims with compiler admission. Lock order is
+/// always compile gate then texture reservations. No GPU work or waits
+/// occur under the texture reservation lock.
+pub(crate) fn with_preparation_budget<T>(reserve: impl FnOnce(u64) -> T) -> T {
+    let state = gate().state.lock().unwrap_or_else(|e| e.into_inner());
+    reserve((state.running.len() as u64).saturating_mul(state.estimator.expected()))
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         let g = gate();
@@ -270,7 +278,10 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let mut waited = false;
     let mut state = g.state.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        let figures = crate::memguard::figures_now();
+        let figures = crate::memguard::figures_now().map(|mut f| {
+            f.free_commit = f.free_commit.saturating_sub(crate::streaming::pending_cpu());
+            f
+        });
         let private = process_memory().private;
         let (verdict, id) = state.try_start(name, figures, floors, private, gated, crate::residency::upload_refused());
         if verdict == Verdict::Allow {

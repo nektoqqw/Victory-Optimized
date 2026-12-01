@@ -897,3 +897,44 @@ fn memory_bench_reclaims_and_regrows_with_correct_bytes() {
         println!("reclaim/regrow round {round}: copied bytes match; idle lists and peak fetch capacity reclaimed");
     }
 }
+
+/// A bounded two-scene transition spike with real graphics/compute queues,
+/// content copies and retirement. Critical pressure is injected into the
+/// idle-only reclamation policy; Windows commit is never exhausted for a test.
+#[test]
+#[ignore = "on the card; own process; bounded scene-transition reclamation workload"]
+fn memory_bench_scene_transition_reclaims_completed_lists() {
+    let Some(mut rig) = Rig::new() else {
+        eprintln!("no host GPU: nothing measured");
+        return;
+    };
+    let pace = std::time::Duration::from_millis(8);
+    frames(&mut rig, 12, 2, pace);
+    for generation in 0..3u8 {
+        // A new scene's source bytes must not alias an old scene's contents.
+        // SAFETY: this test owns SRC bytes, and preceding submissions landed.
+        unsafe { std::slice::from_raw_parts_mut(rig.src.1 as *mut u8, SRC).fill(0x41 + generation); }
+        rig.spike();
+        quiesce();
+        let before = census();
+        let (idle_before, _) = crate::list::idle();
+        crate::list::trim_idle_to(now_ms(), true);
+        let (idle_after, scratch_after) = crate::list::idle();
+        assert!(idle_after <= 16, "idle allocator warm reserve exceeded");
+        assert_eq!(scratch_after, 0, "critical reclamation kept unused upload chunks");
+        let after = census();
+        // Physical resources and descriptors used by unfinished lists never
+        // enter IDLE. Recreate/reuse on the next scene, then verify real bytes.
+        frames(&mut rig, 6, 2, pace);
+        rig.spike();
+        quiesce();
+        // SAFETY: spike/quiesce waited for both queues and merged GPU writes.
+        unsafe {
+            let want = std::slice::from_raw_parts(rig.src.1 as *const u8, SPIKE_BIG);
+            let got = std::slice::from_raw_parts(rig.big.1 as *const u8, BIG);
+            for bytes in got.chunks_exact(SPIKE_BIG) { assert!(bytes == want, "scene {generation}: copied bytes differ after regrowth"); }
+        }
+        println!("scene transition {generation}: idle lists {idle_before} -> {idle_after}; reclaimed completed recordings, regrowth bytes match");
+        table("scene transition", &[("scene spike", &before), ("critical idle trim", &after)], None);
+    }
+}

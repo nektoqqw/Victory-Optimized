@@ -762,15 +762,26 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-/// An explicitly configured directory for Wine's sparse physical-page
+/// An explicitly configured directory for sparse physical-page
 /// section files. Set before title code starts.
 static PAGE_FILES: OnceLock<PathBuf> = OnceLock::new();
 
-/// Uses uniquely owned sparse files for physical-page sections under Wine.
+/// Registers the directory for uniquely owned sparse physical-page files.
 /// The caller has already applied the repository path policy and created
 /// `dir`. A repeated setup cannot change the backing of a running title.
 pub fn use_page_files(dir: PathBuf) {
     let _ = PAGE_FILES.set(dir);
+}
+
+fn page_files_enabled(wine: bool, native_opt_in: bool) -> bool {
+    wine || native_opt_in
+}
+
+fn page_files_directory() -> Option<&'static Path> {
+    static NATIVE: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_NATIVE_FILE_BACKED_PAGES").is_some_and(|v| v == "1")
+    });
+    page_files_enabled(on_wine(), *NATIVE).then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path)
 }
 
 /// A new file no other process can open while it backs a section. The
@@ -1281,10 +1292,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // The configured directory applies only under Wine. Native Windows
-    // retains its existing pagefile sections even if it reads the same
-    // cross-platform configuration.
-    let dir = on_wine().then(|| PAGE_FILES.get()).flatten().map(PathBuf::as_path);
+    // Native Windows needs an explicit opt-in in addition to the configured
+    // backing directory. Host copies still use the same GPU lifetime rules.
+    let dir = page_files_directory();
     let section = match Section::new(size, n, dir) {
         Ok(section) => Arc::new(section),
         Err(error) => {
@@ -4242,6 +4252,42 @@ mod tests {
 
     fn files_in(dir: &Path) -> usize {
         std::fs::read_dir(dir).unwrap().count()
+    }
+
+    #[test]
+    fn native_page_files_require_explicit_opt_in() {
+        assert!(!page_files_enabled(false, false));
+        assert!(page_files_enabled(false, true));
+        assert!(page_files_enabled(true, false));
+    }
+
+    /// Compare one identical page trace in separate process invocations.
+    #[test]
+    #[ignore = "256 MiB native commit measurement on a disk filesystem"]
+    fn physical_section_commit_measurement() {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+        let file_backed = std::env::var_os("VICTORY_TEST_FILE_BACKING").is_some_and(|v| v == "1");
+        let commit = || {
+            let mut info = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
+            // SAFETY: the OS writes to this sized structure.
+            assert_ne!(unsafe { K32GetPerformanceInfo(&mut info, info.cb) }, 0);
+            (info.CommitTotal * info.PageSize) as i64
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = 256 << 20;
+        let pages = bytes / PAGE;
+        let before = commit();
+        let section = Section::new(bytes, pages, file_backed.then_some(dir.path())).unwrap();
+        let base = section.window(0, pages).unwrap();
+        // SAFETY: the section owns this writable window for all these pages.
+        // Dirty each OS page to exercise file allocation as well as mapping.
+        for offset in (0..bytes).step_by(4096) {
+            unsafe { (base as *mut u8).add(offset).write_volatile(1) };
+        }
+        let after = commit();
+        drop(section);
+        println!("file_backed={file_backed} touched_mib=256 commit_delta_mib={:.1}", (after - before) as f64 / (1 << 20) as f64);
+        assert_eq!(files_in(dir.path()), 0);
     }
 
     #[test]

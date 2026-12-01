@@ -275,6 +275,12 @@ pub(crate) fn wanted(n: u64) -> bool {
     let Some(folder) = folder() else {
         return false;
     };
+    // Keep diagnostic runs on small hosts to one explicitly requested frame.
+    // Target dumps still use `listed`, including the command trace and F9.
+    static REQUEST_ONLY: OnceLock<bool> = OnceLock::new();
+    if *REQUEST_ONLY.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_REQUEST_ONLY")) {
+        return listed(n);
+    }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;

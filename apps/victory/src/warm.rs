@@ -88,6 +88,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    let recovery = std::env::var_os("VICTORY_WARM_RECOVERY_KEYS").map(|path| {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading the recovery pipeline keys in {path:?}"))?;
+        recovery_keys(&text)
+    }).transpose()?;
     let began = Instant::now();
     // (A first preload on a PC no run has written pipelines down on yet: none known.)
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -111,6 +116,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);
+    if let Some(recovery) = &recovery {
+        let missing: Vec<_> = recovery.iter().filter(|key| !keys.contains(key)).collect();
+        anyhow::ensure!(missing.is_empty(), "pipeline book lacks recovery recipes: {missing:?}");
+        anyhow::ensure!(shared, "recovery requires warm --used and VICTORY_WARM_SHARED=1");
+    }
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     // A shared mark means "stored in the library": without the library's file it is not trusted.
     let library_dir = library_folder(&dir, std::env::var_os("VICTORY_LIBRARY_DIR"));
@@ -140,10 +150,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            (again || !done.contains(key)) && !bad.contains(key)
+                && recovery.as_ref().map_or_else(|| !used || early.contains(key), |wanted| wanted.iter().any(|entry| entry == key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    if let Some(wanted) = &recovery {
+        all.sort_by_key(|&n| wanted.iter().position(|key| key == &keys[n]).unwrap_or(usize::MAX));
+    } else {
+        all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    }
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -176,8 +191,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                            if count.is_multiple_of(if recovery.is_some() { 25 } else { 1000 }) || count == all.len() {
+                                println!("[ZAYKKO] Precompilation: {count} / {} known tasks, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             // One with no host pipeline was left out (a
@@ -229,7 +244,38 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             fill_library(&dir, &keys, &fingerprint, &made, &done_out)?;
         }
     }
+    if let Some(recovery) = &recovery {
+        let listed = std::fs::read_to_string(&done_file)?;
+        let stored: HashSet<_> = listed.lines().filter_map(|line| {
+            let (fp, key) = line.split_once(' ')?;
+            (fp == fingerprint).then_some(key)
+        }).collect();
+        let missing: Vec<_> = recovery.iter().filter(|key| !stored.contains(key.as_str())).collect();
+        anyhow::ensure!(library_dir.join(LIBRARY_FILE).is_file() && missing.is_empty(),
+            "recovery PSOs unavailable after warmup: {missing:?}");
+        println!("Recovery pipeline library ready: {} recorded PSOs.", recovery.len());
+    }
     Ok(())
+}
+
+fn recovery_keys(text: &str) -> Result<Vec<String>> {
+    let mut keys = Vec::new();
+    for key in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        anyhow::ensure!(key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()), "invalid recovery PSO key: {key:?}");
+        let key = key.to_ascii_lowercase();
+        if !keys.contains(&key) { keys.push(key); }
+    }
+    anyhow::ensure!(!keys.is_empty(), "recovery PSO list is empty");
+    Ok(keys)
+}
+
+#[test]
+fn recovery_list_preserves_priority_and_rejects_non_keys() {
+    let a = "ABCDEF0123456789ABCDEF0123456789";
+    let b = "0123456789abcdef0123456789abcdef";
+    assert_eq!(recovery_keys(&format!("{a}\n{b}\n{a}\n")).unwrap(), [a.to_ascii_lowercase(), b.to_owned()]);
+    assert!(recovery_keys(" ").is_err());
+    assert!(recovery_keys(&format!("{a} unexpected")).is_err());
 }
 
 /// The library's file in the pipelines folder (`pipeline/library.rs`).
@@ -401,13 +447,18 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
-        Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
+        let mut command = Command::new(exe);
+        command.args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
-            .spawn()
+            .creation_flags(IDLE_PRIORITY_CLASS);
+        if let Some(path) = std::env::var_os("VICTORY_COMMIT_WATCHDOG_FILE") {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            command.env("VICTORY_COMMIT_WATCHDOG_FILE", PathBuf::from(path).with_extension(format!("worker-{id}.csv")));
+        }
+        command.spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };
     let Some(out) = process.stdout.take() else { return (these.len(), None) };
