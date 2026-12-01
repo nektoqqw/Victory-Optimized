@@ -191,8 +191,8 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
                             state.0.push(ms);
                             state.1 += usize::from(!there);
                             let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                            if count.is_multiple_of(if recovery.is_some() { 25 } else { 1000 }) || count == all.len() {
+                                println!("[ZAYKKO] Precompilation: {count} / {} known tasks, {:.0} s", all.len(), began.elapsed().as_secs_f64());
                             }
                             drop(state);
                             // One with no host pipeline was left out (a

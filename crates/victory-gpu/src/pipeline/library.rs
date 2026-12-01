@@ -604,7 +604,13 @@ fn library() -> Option<&'static Library> {
     LIBRARY
         .get_or_init(|| {
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = library_dir().map_or(Blob::None, |d| Blob::of(&d));
+            let folder = library_dir();
+            let blob = folder.as_ref().map_or(Blob::None, |d| Blob::of(d));
+            tracing::info!(
+                path = ?folder.as_ref().map(|d| d.join(LIBRARY_FILE)),
+                bytes = blob.bytes().len(),
+                "host pipeline library input"
+            );
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
