@@ -599,6 +599,7 @@ static PEAK_OUTSTANDING: AtomicU64 = AtomicU64::new(0);
 pub(super) static ACTIVE_BUILDS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn recovery_stats() {
+    crate::streaming::log();
     tracing::info!(
         commit_deferrals = crate::memguard::COMMIT_DEFERRALS.load(Ordering::Relaxed),
         driver_out_of_memory = super::refused::DRIVER_OUT_OF_MEMORY.load(Ordering::Relaxed),

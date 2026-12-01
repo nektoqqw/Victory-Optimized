@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
+mod streaming;
+#[cfg(windows)]
 mod alias_rt;
 #[cfg(windows)]
 mod barstat;

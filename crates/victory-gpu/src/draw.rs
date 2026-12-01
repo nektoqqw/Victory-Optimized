@@ -4378,6 +4378,28 @@ impl State {
                 served = false;
                 break;
             }
+            // Optional preparation competes with recording threads and PSO
+            // compiles for host commit. Required bake/bind paths bypass this
+            // scoped claim and never wait for another request to release it.
+            // Unknown sampling history must remain eligible. Only confirmed
+            // unused slots are speculative; this gate cannot suppress a
+            // visible first upload or an input required by a bake.
+            let speculative = !required && !first_upload
+                && crate::sampled::sampled_lately(index, 120) == Some(false);
+            let _preparing = if is_texture && speculative {
+                let key = [std::ptr::from_ref(heap) as u64, u64::from(index), write];
+                match crate::streaming::reserve(key, placed_len) {
+                    Some(reservation) => Some(reservation),
+                    None => {
+                        served = false;
+                        outcome(slot_outcome::HELD);
+                        tells.tell(index, write, Told::Later(frame + 1, most));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
