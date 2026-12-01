@@ -2247,6 +2247,15 @@ fn first_upload_decision(
     if memory.is_some_and(|[budget, used, ..]| used >= budget) {
         return FirstUpload::WholeCard;
     }
+    // `room_ok` is a batch-level snapshot, not permission for an arbitrarily
+    // large next allocation. Resources larger than a pool block use their
+    // own committed allocation, so charge at least their full footprint.
+    let needs_new_block = reserve > widest_free || reserve > free_blocks;
+    if reserve > 0 && needs_new_block
+        && memory.is_some_and(|[budget, used, ..]| used.saturating_add(reserve.max(64 << 20)) >= budget)
+    {
+        return FirstUpload::WholeCard;
+    }
     if room_ok {
         return FirstUpload::Allow;
     }
@@ -2292,7 +2301,7 @@ fn first_upload_decision(
     let needs_new_block = reserve > widest_free || reserve > free_blocks;
     // The pool commits a whole 64 MiB heap for the first piece, not just
     // the piece's footprint. Charge that commitment before admitting it.
-    if needs_new_block && used.saturating_add(64 << 20) >= budget {
+    if needs_new_block && used.saturating_add(reserve.max(64 << 20)) >= budget {
         return FirstUpload::WholeCard;
     }
     FirstUpload::Allow
@@ -7082,6 +7091,21 @@ float4 lit() : SV_Target { return 1.0; }
             super::first_upload_decision(memory, 0, true, false, 128, ceiling, budget, 0, 0),
             super::FirstUpload::Allow
         );
+    }
+
+    #[test]
+    fn a_batch_room_snapshot_cannot_admit_an_oversized_allocation() {
+        const MIB: u64 = 1 << 20;
+        for budget in [4096, 6144, 8192, 24576] {
+            for free in [32, 64, 128, 512, 1024] {
+                for bytes in [1, 64, 128, 512, 1024, 2048] {
+                    let result = super::first_upload_decision(
+                        Some([budget * MIB, (budget - free) * MIB, 0, 0]),
+                        bytes * MIB, true, false, 128, 0, 0, 0, 0);
+                    assert_eq!(result == super::FirstUpload::WholeCard, bytes.max(64) >= free);
+                }
+            }
+        }
     }
 
     /// Fork PR #1336 (CwWwWwW, f8fab6fb): the source a placed view aliases
