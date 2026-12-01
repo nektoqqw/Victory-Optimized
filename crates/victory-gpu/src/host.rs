@@ -1206,6 +1206,21 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    // TerminateProcess bypasses the logging guard. Keep a small durable report
+    // before handing control to the process failure callback.
+    if let Some(path) = std::env::var_os("VICTORY_FAILURE_REPORT").map(std::path::PathBuf::from)
+        && path.is_absolute()
+    {
+        use std::io::Write;
+        let process = crate::compilemem::process_memory();
+        let figures = crate::memguard::figures_now();
+        let video = made_host().and_then(Host::video_memory_groups);
+        let report = format!("ZAYKKO runtime failure\n{text}\nprivate_bytes={}\nworking_set_bytes={}\nmemory={figures:?}\nDXGI_local_nonlocal={video:?}\nsubmissions_started_finished={:?}\n", process.private, process.working, submissions());
+        if let Ok(mut file) = std::fs::File::create(path) {
+            let _ = file.write_all(report.as_bytes().get(..report.len().min(65536)).unwrap_or_default());
+            let _ = file.sync_data();
+        }
+    }
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
@@ -1225,9 +1240,13 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// Capture the budgets at the failing reset; an earlier periodic sample may
 /// describe a different frame. The original error survives unavailable counters.
 fn reset_error(part: &str, error: &windows::core::Error) -> String {
+    command_error(part, "reset", error)
+}
+
+fn command_error(part: &str, operation: &str, error: &windows::core::Error) -> String {
     use std::fmt::Write;
 
-    let mut text = format!("a host command {part} did not reset ({error})");
+    let mut text = format!("a host command {part} did not {operation} ({error})");
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
         if let Some(m) = crate::residency::memory_status() {
             let _ = write!(
@@ -9840,9 +9859,9 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
+            crate::residency::allocation_error(&e);
+            let reason = command_error("list", "close", &e);
+            fail(format_args!("{reason}"));
         }
     }
 

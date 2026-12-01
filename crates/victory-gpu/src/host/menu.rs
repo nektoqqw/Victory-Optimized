@@ -33,7 +33,7 @@ use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -160,7 +160,7 @@ const ABOUT_S_RES: [&str; 3] = [
 /// The note after the first Enter on it: the second one does it.
 const CONFIRM_PRELOAD: &str = "ENTER AGAIN: SAVE, CLOSE THE GAME AND PRELOAD";
 /// The last line of the box: where this build comes from.
-const REPO: &str = "GITHUB.COM/TRUSTNO1-CODER/VICTORY-NVIDIA";
+const REPO: &str = "ZAYKKO RUNTIME - EXPERIMENTAL";
 const RIM: u32 = 4;
 const UPLOADS: usize = 4;
 
@@ -340,6 +340,11 @@ fn about_item(var: &str) -> [&'static str; 3] {
             "A PANEL OF NUMBERS: FRAME TIMES, CARD AND MEMORY USE,",
             "WHAT WAS SKIPPED OR IS WAITED FOR. F3 TURNS IT ON OR",
             "OFF WHILE YOU PLAY.",
+        ],
+        "VICTORY_TEXTURE_ROOM_PERCENT" => [
+            "OPTIONAL TEXTURE PREFETCH SHARE OF THE DXGI BUDGET.",
+            "AUTO KEEPS ROOM FOR TARGETS AND OTHER GPU RESOURCES.",
+            "CHANGES APPLY AFTER RESTART. TEXTURE QUALITY IS KEPT.",
         ],
         "VICTORY_FULLSCREEN" => [
             "ON: THE GAME FILLS THE SCREEN IN A WINDOW WITH NO BORDER.",
@@ -558,6 +563,69 @@ const CLOSE: usize = 5;
 const SAVE_QUIT: usize = 6;
 const SAVE_RESTART: usize = 7;
 const SAVE_NEXT: usize = 8;
+
+const CONTROL_ACTIONS: [&str; 5] = [
+    "APPLY OPTIMIZED CONFIGURATION (RESTART)",
+    "RESTORE OPTIMIZED CONFIGURATION (NEXT START)",
+    "PREPARE KNOWN SHADER CACHE (RESTART)",
+    "EXPORT DIAGNOSTICS",
+    "CLOSE",
+];
+
+/// A request, not a declaration that the hardware or current presenter
+/// supports FG. The next play start validates support and reports fallback.
+const OPTIMIZED: [(&str, &str); 8] = [
+    (CONSOLE, "series-s"), (DLSS, "quality"), (S_RES, "720"),
+    (FRAMEGEN, "2"), ("VICTORY_MENU_FG_TYPE", "dlss"),
+    ("VICTORY_MENU_FPS", "30"), ("VICTORY_WATER_LIGHT", "0"),
+    ("VICTORY_BVH_BUILDER", "0"),
+];
+
+fn engineering_menu() -> bool {
+    crate::asked_for!("VICTORY_MENU_ENGINEERING")
+}
+
+static CONTROL_RECT: Mutex<Option<(i32, i32, u32, u32, u32)>> = Mutex::new(None);
+
+fn control_hit((x, y, width, height, scale): (i32, i32, u32, u32, u32), point: (i32, i32)) -> Option<usize> {
+    let (px, py) = (point.0 - x, point.1 - y);
+    if px < 0 || py < 0 || px as u32 >= width || py as u32 >= height || scale == 0 { return None; }
+    let local_y = py as u32 / scale;
+    if local_y < RIM { return None; }
+    let row = ((local_y - RIM) / CELL.1) as usize;
+    (15..15 + CONTROL_ACTIONS.len()).contains(&row).then(|| row - 15)
+}
+
+fn pointer_action() -> Option<usize> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow};
+    let rect = (*CONTROL_RECT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let mut point = POINT::default();
+    // SAFETY: plain queries into our own point, only while our window has focus.
+    unsafe {
+        GetCursorPos(&mut point).ok()?;
+        if !ScreenToClient(GetForegroundWindow(), &mut point).as_bool() { return None; }
+    }
+    control_hit(rect, (point.x, point.y))
+}
+
+/// The existing line format remains readable by old launchers. Comments
+/// carry the schema version, and replacing an existing file is atomic.
+fn atomic_settings(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let temp = path.with_extension(format!("tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(temp); }
+    result
+}
 /// The line under MOUSE AND KEYBOARD that opens the list of key bindings ([`binds`]):
 /// a setting of one value, never saved.
 const BINDS: &str = "VICTORY_MENU_KEY_BINDINGS";
@@ -797,7 +865,7 @@ fn watch_keys() {
     static WATCH: std::sync::Once = std::sync::Once::new();
     WATCH.call_once(|| {
         let _ = std::thread::Builder::new().name("settings menu keys".into()).spawn(|| {
-            const WATCHED: [u16; 7] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+            const WATCHED: [u16; 8] = [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_LBUTTON];
             let mut was = [false; WATCHED.len()];
             loop {
                 std::thread::sleep(Duration::from_millis(10));
@@ -910,6 +978,11 @@ impl Buffers {
 
 /// The menu of a presenter.
 pub(super) struct Menu {
+    /// The main screen offers actions only. Engineering settings remain
+    /// available solely in an explicitly requested diagnostic start.
+    control_at: usize,
+    control_sample: Vec<String>,
+    control_updated: u64,
     /// The values chosen, by item (as at start until changed).
     values: Vec<String>,
     /// The values at start.
@@ -932,6 +1005,117 @@ pub(super) struct Menu {
 }
 
 impl Menu {
+    fn control_lines(&self) -> Vec<String> {
+        let mut out = vec!["ZAYKKO RUNTIME - GRAPHICS CONTROL CENTER".to_owned(),
+            "ARROWS/CLICK SELECT  ENTER APPLY  F1/ESC CLOSE".to_owned(), String::new()];
+        out.extend(self.control_sample.iter().cloned());
+        while out.len() < 15 { out.push(String::new()); }
+        for (i, action) in CONTROL_ACTIONS.iter().enumerate() {
+            out.push(format!("{} {action}", if self.control_at == i { '>' } else { ' ' }));
+        }
+        out.push(String::new());
+        out.push("OPTIMIZED REQUEST: SERIES S / QUALITY / 720 / CAP 30".to_owned());
+        out.push("FG 2X IS REQUESTED; SUPPORT CHECKED AT NEXT START".to_owned());
+        out.push("CONFIGURATION CHANGES REQUIRE A SAFE RESTART".to_owned());
+        out.push("ENGINEERING SETTINGS REQUIRE A DIAGNOSTIC START".to_owned());
+        while out.len() < LINES as usize - 2 { out.push(String::new()); }
+        out.push(self.note.chars().take(COLUMNS as usize).collect());
+        out.push(REPO.to_owned());
+        out.truncate(LINES as usize);
+        out.into_iter().map(|line| line.chars().take(COLUMNS as usize).collect()).collect()
+    }
+
+    fn control_sample_now(&mut self) {
+        let fps = f64::from(super::METER_FPS_TENTHS.load(Ordering::Relaxed)) / 10.0;
+        let mut lines = vec![if fps > 0.0 {
+            format!("REAL RENDERED: {fps:.1} FPS   {:.1} MS/FRAME", 1000.0 / fps)
+        } else { "REAL RENDERED FPS: WAITING FOR SAMPLE".to_owned() }];
+        lines.push("DISPLAYED FPS: UNKNOWN (NO DISPLAY COUNTER)".to_owned());
+        let fg = match crate::streamline::framegen_reading() {
+            crate::streamline::FramegenReading::Off => "OFF".to_owned(),
+            crate::streamline::FramegenReading::Dlss(Some(n)) => format!("DLSS: {n} SHOWN PER RENDERED FRAME"),
+            crate::streamline::FramegenReading::Dlss(None) => "DLSS: WAITING FOR DRIVER SAMPLE".to_owned(),
+            crate::streamline::FramegenReading::Fsr => "FSR: ENABLED; DISPLAY COUNT UNKNOWN".to_owned(),
+        };
+        lines.push(format!("FRAME GENERATION EFFECTIVE: {fg}"));
+        if let Some(host) = super::host() {
+            if let Some(adapter) = &host.adapter {
+                // SAFETY: a query on the presenter's live adapter.
+                if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..end]);
+                    lines.push(format!("GPU: {}  {} MIB", name.to_ascii_uppercase(), desc.DedicatedVideoMemory >> 20)
+                        .chars().take(COLUMNS as usize).collect());
+                }
+            }
+            if let Some([local, shared]) = host.video_memory_groups() {
+                lines.push(format!("VRAM: {} / {} MIB BUDGET", local[1] >> 20, local[0] >> 20));
+                lines.push(format!("GPU SHARED: {} / {} MIB BUDGET", shared[1] >> 20, shared[0] >> 20));
+            }
+        }
+        let process = crate::compilemem::process_memory();
+        lines.push(format!("RAM WORKING: {}  PRIVATE COMMIT: {} MIB", process.working >> 20, process.private >> 20));
+        if let Some(figures) = crate::memguard::figures_now() {
+            lines.push(format!("SYSTEM COMMIT HEADROOM: {} MIB", figures.free_commit >> 20));
+        }
+        let [pending, active, made, loaded] = crate::pipeline::memory_sample();
+        lines.push(format!("PSO: {pending} PENDING / {active} ACTIVE / {made} CREATED"));
+        let (hits, misses) = crate::shader_cache::counts();
+        lines.push(format!("SHADER CACHE: {hits} HITS / {misses} MISSES; PSO {loaded} LOADS"));
+        lines.push(format!("TEXTURE STAGING: {} MIB  PRESSURE: {}", crate::texture::live_staging_bytes() >> 20,
+            if crate::residency::pressured() { "HIGH" } else { "NORMAL" }));
+        lines.push(format!("EFFECTIVE: {} / DLSS {} / CAP {}", get(CONSOLE), get(DLSS), get("VICTORY_MENU_FPS")).to_ascii_uppercase());
+        self.control_sample = lines;
+        self.control_updated = super::now_ms();
+        self.changed = true;
+    }
+
+    fn optimized(&mut self) {
+        for &(name, value) in &OPTIMIZED {
+            if let Some(i) = ITEMS.iter().position(|item| item.var == name) {
+                self.values[i] = value.to_owned();
+            }
+        }
+    }
+
+    fn export_diagnostics(&mut self) {
+        self.control_sample_now();
+        let root = std::env::var_os("VICTORY_HOME").map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("victory")));
+        let Some(root) = root else { self.note = "NO DIAGNOSTIC OUTPUT FOLDER".to_owned(); return };
+        let dir = root.join("diagnostics");
+        let path = dir.join(format!("zaykko-diagnostics-{}.txt", super::now_ms()));
+        if !path.is_absolute() {
+            self.note = "DIAGNOSTICS NEED AN ABSOLUTE RUNTIME HOME FOLDER".to_owned();
+            return;
+        }
+        let mut text = String::from("ZAYKKO Runtime diagnostic summary v1\nEXPERIMENTAL - GAME VALIDATION PENDING\n");
+        text.push_str(&self.control_sample.join("\n"));
+        text.push_str("\nRequested settings (applied at next start):\n");
+        for &(name, _) in &OPTIMIZED { text.push_str(&format!("{name}={}\n", self.value(name))); }
+        self.note = match std::fs::create_dir_all(&dir).and_then(|_| atomic_settings(&path, &text)) {
+            Ok(()) => "DIAGNOSTICS SAVED IN THE RUNTIME HOME FOLDER".to_owned(),
+            Err(error) => { tracing::warn!(%error, "control center diagnostics not saved"); "DIAGNOSTIC EXPORT FAILED".to_owned() }
+        };
+    }
+
+    fn control_key(&mut self, vk: u16) {
+        if vk != VK_RETURN { self.note.clear(); }
+        match vk {
+            VK_UP => self.control_at = (self.control_at + CONTROL_ACTIONS.len() - 1) % CONTROL_ACTIONS.len(),
+            VK_DOWN => self.control_at = (self.control_at + 1) % CONTROL_ACTIONS.len(),
+            VK_RETURN => match self.control_at {
+                0 => { self.optimized(); if self.save() { self.restart(Then::Play); } }
+                1 => { self.optimized(); self.save(); }
+                2 if self.note != CONFIRM_PRELOAD => self.note = CONFIRM_PRELOAD.to_owned(),
+                2 => { if self.save() { self.restart(Then::Preload); } }
+                3 => self.export_diagnostics(),
+                _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
+            },
+            _ => {}
+        }
+        self.changed = true;
+    }
     pub(super) fn new() -> Menu {
         // Start the key thread now: F1 must be seen while the menu is closed.
         watch_keys();
@@ -950,7 +1134,7 @@ impl Menu {
                 }
             })
             .collect();
-        Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
+        Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None }
     }
 
     fn open() -> bool {
@@ -984,7 +1168,11 @@ impl Menu {
     }
 
     fn lines(&self) -> Vec<String> {
-        self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+        if engineering_menu() {
+            self.lines_with_streamline(std::env::var_os("VICTORY_STREAMLINE_DIR").is_some())
+        } else {
+            self.control_lines()
+        }
     }
 
     fn lines_with_streamline(&self, streamline_configured: bool) -> Vec<String> {
@@ -1224,11 +1412,11 @@ impl Menu {
             kept.retain(|(k, _)| k != item.var);
             kept.push((item.var.to_owned(), self.values[i].clone()));
         }
-        let mut text = String::from("# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\r\n");
+        let mut text = String::from("# ZAYKKO configuration v2; applied over play defaults at every start (empty: unset).\r\n");
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        match atomic_settings(&path, &text) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -1426,6 +1614,11 @@ impl Menu {
     /// A frame was presented: the keys pressed since the last one.
     pub(super) fn frame(&mut self) {
         self.warmup();
+        if Self::open() && !engineering_menu()
+            && (self.control_sample.is_empty() || super::now_ms().saturating_sub(self.control_updated) >= 1000)
+        {
+            self.control_sample_now();
+        }
         let (pressed, generation) = {
             let mut keys = MENU_KEYS.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut *keys), PAD_GENERATION.load(Ordering::Relaxed))
@@ -1473,6 +1666,17 @@ impl Menu {
                 continue;
             }
             if !open {
+                continue;
+            }
+            if !engineering_menu() {
+                if vk == VK_LBUTTON {
+                    if let Some(action) = pointer_action() {
+                        self.control_at = action;
+                        self.control_key(VK_RETURN);
+                    }
+                } else {
+                    self.control_key(vk);
+                }
                 continue;
             }
             // Only an Enter right after the first one starts a preload, a clearing or an import
@@ -1623,6 +1827,9 @@ impl Menu {
         };
         let (w, h) = (w.min(width), h.min(height));
         let (x, y) = if line.is_some() { (0, 0) } else { ((width - w) / 2, (height - h) / 2) };
+        if open && !engineering_menu() {
+            *CONTROL_RECT.lock().unwrap_or_else(|e| e.into_inner()) = Some((x as i32, y as i32, w, h, scale));
+        }
         let list = &list.list;
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
@@ -1865,7 +2072,7 @@ mod tests {
         }
         let row = ITEMS.iter().position(|i| i.var == "VICTORY_SHADOW_LIFT").unwrap();
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
-        let mut menu = Menu { started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, started: values.clone(), values, at: row, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         assert_eq!(shown_value(&ITEMS[row], ""), "0% (OFF)");
         assert!(live(&ITEMS[row]));
         for percent in 1..=10 {
@@ -1876,7 +2083,7 @@ mod tests {
             let saved = std::fs::read_to_string(&file).unwrap();
             assert!(saved.lines().any(|line| line == format!("VICTORY_SHADOW_LIFT={}", menu.values[row])));
         }
-        assert!(menu.lines().iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
+        assert!(menu.lines_with_streamline(true).iter().any(|line| line.contains("100% (MAX)") && line.contains("LIVE")));
         menu.change_and_save(row, 1);
         assert_eq!(crate::compose::shadow_lift(), 0.0);
         assert!(std::fs::read_to_string(&file).unwrap().contains("VICTORY_SHADOW_LIFT=0\r\n"));
@@ -1977,7 +2184,7 @@ mod tests {
             std::env::remove_var("VICTORY_MENU_FILE");
             std::env::set_var("VICTORY_HOME", &home);
         }
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let dlss = ITEMS.iter().position(|i| i.var == "VICTORY_MENU_DLSS").expect("in the menu");
         menu.change_and_save(dlss, 1);
@@ -2005,11 +2212,11 @@ mod tests {
 
     #[test]
     fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for at in 0..ITEMS.len() + ACTIONS.len() {
             menu.at = at;
-            for line in menu.lines() {
+            for line in menu.lines_with_streamline(true) {
                 assert!(line.len() <= COLUMNS as usize, "{line}");
                 for c in line.bytes() {
                     assert_ne!(glyph(c.to_ascii_uppercase()), glyph(b'#'), "{line}: {}", c as char);
@@ -2020,13 +2227,13 @@ mod tests {
 
     #[test]
     fn the_link_is_always_right_under_the_note() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         for note in ["", "SAVED"] {
             menu.note = note.to_owned();
             for at in 0..ITEMS.len() + ACTIONS.len() {
                 menu.at = at;
-                let lines = menu.lines();
+                let lines = menu.lines_with_streamline(true);
                 assert_eq!(lines.len(), LINES as usize);
                 let n = lines.len();
                 assert!(lines[n - 2].starts_with("* = CHANGED") || lines[n - 2] == note, "{}", lines[n - 2]);
@@ -2112,21 +2319,21 @@ mod tests {
         menu.change(fg, 1);
         assert_eq!(menu.values[fg], "2");
         assert_eq!(menu.note, "RESTART REQUIRED TO ENABLE FRAME GENERATION");
-        let lines = menu.lines();
+        let lines = menu.lines_with_streamline(true);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_FRAMEGEN_RESTART);
         menu.change(fg, -1);
         assert!(menu.note.is_empty());
-        let lines = menu.lines();
+        let lines = menu.lines_with_streamline(true);
         assert_eq!(&lines[lines.len() - 5..lines.len() - 2], about_item(FRAMEGEN));
     }
 
     #[test]
     fn the_picture_line_is_the_consoles() {
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let at = |var: &str| ITEMS.iter().position(|i| i.var == var).expect("in the menu");
         let (console, x, s, dlss) = (at(CONSOLE), at(X_RES), at(S_RES), at(DLSS));
-        let shown = |menu: &Menu, label: &str| menu.lines().iter().any(|l| l.contains(label));
+        let shown = |menu: &Menu, label: &str| menu.lines_with_streamline(true).iter().any(|l| l.contains(label));
         "series-x".clone_into(&mut menu.values[console]);
         assert!(shown(&menu, "SERIES X PICTURE") && !shown(&menu, "SERIES S PICTURE"));
         // down from the console: the Series X line, never the hidden one
@@ -2171,7 +2378,7 @@ mod tests {
         menu.change(s, 2);
         assert_eq!((menu.values[s].as_str(), menu.values[dlss].as_str()), ("540", "performance"));
         menu.at = s;
-        assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
+        assert_eq!(&menu.lines_with_streamline(true)[menu.lines_with_streamline(true).len() - 5..menu.lines_with_streamline(true).len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
         }
@@ -2186,13 +2393,13 @@ mod tests {
         let b = binds::Binds::of(&edited);
         assert_eq!((b.value("rt").as_str(), b.value("Y").as_str(), b.value("LB").as_str()), ("MOUSE1", "E", ""));
         assert_eq!((binds::name(b'W'), binds::name(1), binds::name(0xA2)), ("W".to_owned(), "Mouse1".to_owned(), "0xA2".to_owned()));
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: Some(b) };
         menu.started = menu.values.clone();
         let mut fixed = [BINDS_TITLE, BINDS_HELP, BINDS_BACK, BINDS_OFF, "COULD NOT SAVE BINDINGS.INI", "MOUSE SENSITIVITY: 0.150"].map(str::to_owned).to_vec();
         fixed.extend(binds::ROWS.iter().map(|(_, l)| format!("PRESS A KEY OR MOUSE BUTTON: {l}")));
         for at in 0..=binds::ROWS.len() {
             menu.binds.as_mut().expect("shown").at = at;
-            let lines = menu.lines();
+            let lines = menu.lines_with_streamline(true);
             assert_eq!(lines.len(), 3 + ROWS + 1 + 3 + 2);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_BINDS);
             assert!(lines.iter().any(|l| l.starts_with('>')));
@@ -2208,7 +2415,7 @@ mod tests {
 
     #[test]
     fn values_cycle_both_ways() {
-        let mut menu = Menu { values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, binds: None };
         menu.started = menu.values.clone();
         let n = ITEMS[0].values.len();
         for _ in 0..n {
@@ -2243,10 +2450,10 @@ mod tests {
     #[test]
     fn a_shared_save_name_is_shown_in_letters_the_menu_has() {
         let names = vec!["save 2026-11-27 23-45-10.zip".to_owned(), "Jason's boat ~ 100% [\u{e9}] and a very long name that goes on and on.zip".to_owned()];
-        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
+        let mut menu = Menu { control_at: 0, control_sample: Vec::new(), control_updated: 0, values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: ITEMS.len() + IMPORT, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: names, import_at: 0, picking: true, binds: None };
         menu.started = menu.values.clone();
         let check = |menu: &Menu| {
-            let lines = menu.lines();
+            let lines = menu.lines_with_streamline(true);
             assert_eq!(lines.len(), LINES as usize);
             assert_eq!(lines[lines.len() - 1], REPO);
             assert_eq!(&lines[lines.len() - 5..lines.len() - 2], ABOUT_PICK);

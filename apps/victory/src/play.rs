@@ -150,6 +150,7 @@ const KEPT: &[&str] = &[
     "VICTORY_CONFIG",
     "VICTORY_GAME_DIR",
     "VICTORY_CACHE_DIR",
+    "VICTORY_MENU_FILE",
     "VICTORY_DATA_DIR",
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
@@ -303,16 +304,26 @@ pub(crate) fn preload(exe: &Path) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
-        std::process::Command::new(program)
-            .arg("preload")
-            .arg(&folder)
-            // Its own lines in this window; the start's log is the title's.
-            .env_remove("VICTORY_LOG_FILE")
-            .status()
+        let mut child = std::process::Command::new(program);
+        child.arg("preload").arg(&folder).env_remove("VICTORY_LOG_FILE");
+        // The child's host device must not consume the game's create-new
+        // watchdog file, otherwise successful preparation makes game startup
+        // exit75. Worker reports derive from this separate file too.
+        if let Some(path) = std::env::var_os("VICTORY_COMMIT_WATCHDOG_FILE") {
+            child.env("VICTORY_COMMIT_WATCHDOG_FILE", PathBuf::from(path).with_extension("preload.csv"));
+        }
+        child.status()
     });
     let minutes = began.elapsed().as_secs_f64() / 60.0;
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
+        Ok(s) if s.success() => {
+            if let (Ok(home), Ok(program)) = (home(), std::env::current_exe())
+                && let Some(mark) = warmup_mark(&home, &program)
+            {
+                let _ = record_preload_success(&mark, true);
+            }
+            println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+        }
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
     }
@@ -358,6 +369,13 @@ fn home() -> Result<PathBuf> {
     }
     let base = std::env::var_os("LOCALAPPDATA").context("no %LOCALAPPDATA% to keep settings and logs in")?;
     Ok(PathBuf::from(base).join("victory"))
+}
+
+/// A persistent menu file can be shared by isolated per-run log directories.
+/// The same path is passed to F1 below, so reads and writes have one owner.
+fn menu_path(home: &Path, selected: Option<std::ffi::OsString>) -> PathBuf {
+    selected.filter(|p| !p.is_empty()).map(PathBuf::from)
+        .unwrap_or_else(|| home.join("victory-settings.txt"))
 }
 
 /// `victory pads`: the pad settings `victory-settings.txt` holds (`VICTORY_PAD_BUTTONS`,
@@ -1172,6 +1190,12 @@ fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
     Some(home.join("warmed").join(&hash.as_str()[..16]))
 }
 
+fn record_preload_success(mark: &Path, success: bool) -> std::io::Result<()> {
+    if !success { return Ok(()); }
+    if let Some(parent) = mark.parent() { std::fs::create_dir_all(parent)?; }
+    std::fs::write(mark, "this victory.exe completed shader preparation\r\n")
+}
+
 /// Keep paths as environment values when PowerShell starts the launcher again.
 fn set_restart(
     settings: &mut BTreeMap<String, String>,
@@ -1236,7 +1260,8 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
 
     let home = home()?;
     std::fs::create_dir_all(&home).with_context(|| format!("creating {}", home.display()))?;
-    let menu_file = home.join("victory-settings.txt");
+    let menu_file = menu_path(&home, std::env::var_os("VICTORY_MENU_FILE"));
+    victory_core::ensure_outside_repo(&menu_file)?;
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
     let (planned, _) = settings(o, &menu, Some(Path::new(".")));
@@ -1321,10 +1346,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && let Some(mark) = warmup_mark(&home, &program)
         && !mark.exists()
     {
-        if let Some(dir) = mark.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
         println!("First start of this version of victory.exe: every shader is made before the game starts,");
         println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
         preload = true;
@@ -1450,6 +1471,30 @@ pub(crate) fn hold_window() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_menu_path_survives_isolated_run_directories() {
+        let home = Path::new("run-one");
+        assert_eq!(menu_path(home, None), home.join("victory-settings.txt"));
+        assert_eq!(menu_path(home, Some("".into())), home.join("victory-settings.txt"));
+        let stable = PathBuf::from("profile").join("victory-settings.txt");
+        assert_eq!(menu_path(home, Some(stable.clone().into_os_string())), stable);
+        assert_eq!(menu_path(Path::new("run-two"), Some(stable.clone().into_os_string())), stable);
+        assert!(!stale_switch("VICTORY_MENU_FILE"));
+    }
+
+    #[test]
+    fn interrupted_preparation_is_not_marked_ready() {
+        let root = std::env::temp_dir().join(format!("victory-preparation-{}", std::process::id()));
+        let mark = root.join("ready");
+        let _ = std::fs::remove_file(&mark);
+        record_preload_success(&mark, false).unwrap();
+        assert!(!mark.exists());
+        record_preload_success(&mark, true).unwrap();
+        assert!(mark.exists());
+        std::fs::remove_file(mark).unwrap();
+        let _ = std::fs::remove_dir(root);
+    }
 
     #[test]
     fn clearing_the_shader_cache_leaves_the_translated_title() {
